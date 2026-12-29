@@ -261,8 +261,12 @@ impl<'a> Server<'a> {
             Note::Request(Request::Latency(_)) => session.pass_on_latency(self.latency),
             Note::Latency(latency) => {
                 let slot = usize::from(latency.direction == Direction::Output);
-                session.latencies[slot] = Some(latency);
-                session.pass_on_latency(self.latency);
+                // Older versions of PipeWire repeat it after every report.
+                // Answering those would never end.
+                if session.latencies[slot].as_ref() != Some(&latency) {
+                    session.latencies[slot] = Some(latency);
+                    session.pass_on_latency(self.latency);
+                }
             }
             Note::Appeared(object) => session.appeared(&object, &self.notes),
             Note::Removed(id) => {

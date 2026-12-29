@@ -55,6 +55,8 @@ fn run(detach: bool) -> std::io::Result<()> {
     if detach {
         // Fails if this already leads a session, which is just as good.
         let _ = rustix::process::setsid();
+        // Lets go of the folder it was started from.
+        let _ = std::env::set_current_dir("/");
     }
     engine::run()
 }
