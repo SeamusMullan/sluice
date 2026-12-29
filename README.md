@@ -14,7 +14,7 @@ a test tune and plays nothing.
 
 ## Try it
 
-Needs Rust 1.89 or newer. On Linux it also needs PipeWire 1.0 or newer with
+Needs Rust 1.90 or newer. On Linux it also needs PipeWire 1.0 or newer with
 WirePlumber, and to build it, the PipeWire headers and libclang:
 
 ```sh
