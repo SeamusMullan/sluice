@@ -342,6 +342,27 @@ fn the_switch_sends_everything_through_sluice_and_back() {
 
 #[test]
 #[ignore = "needs PipeWire"]
+fn with_the_switch_on_the_device_may_come_and_go() {
+    let session = Session::start();
+    let (_engine, mut client) = session.engine_and_client();
+    let _player = session.play(sine(440.0, 0.1, 120.0), 48_000, None);
+    client.ask(Command::RouteAll(true));
+    let playing_on = |client: &mut Client, name: &str| {
+        client.wait_for(name, |state| state.playing_on.as_deref() == Some(name));
+        assert!(client.state().route_all);
+        wait_until("programs stay with Sluice", || {
+            session.plays_on("test-player") == ["sluice"]
+        });
+    };
+    playing_on(&mut client, "device-a");
+    session.unplug("device-a");
+    playing_on(&mut client, "device-b");
+    session.plug_in("device-a", 1_000);
+    playing_on(&mut client, "device-a");
+}
+
+#[test]
+#[ignore = "needs PipeWire"]
 fn another_default_picked_elsewhere_turns_the_switch_off() {
     let session = Session::start();
     let (_engine, mut client) = session.engine_and_client();
