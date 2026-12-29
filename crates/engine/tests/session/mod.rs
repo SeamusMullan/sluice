@@ -170,6 +170,15 @@ impl Session {
         serde_json::from_str(&self.run("pw-dump", &[])).unwrap_or_default()
     }
 
+    /// Version of the server, without the last part.
+    pub fn version(&self) -> (u32, u32) {
+        let dump = self.dump();
+        let core = dump.iter().find(|object| object["id"] == 0).unwrap();
+        let version = core["info"]["version"].as_str().unwrap();
+        let mut parts = version.split('.').map(|part| part.parse().unwrap_or(0));
+        (parts.next().unwrap_or(0), parts.next().unwrap_or(0))
+    }
+
     pub fn node(&self, name: &str) -> Option<u64> {
         let dump = self.dump();
         let node = dump.iter().find(|object| {
