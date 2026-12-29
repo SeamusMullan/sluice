@@ -84,8 +84,9 @@ impl Routing {
             self.asked.clear();
             return self.switch(self.on);
         }
-        if self.asked.front() == Some(&device) {
-            self.asked.pop_front();
+        // Usually the first. PipeWire may leave out some, but not reorder them.
+        if let Some(index) = self.asked.iter().position(|asked| *asked == device) {
+            self.asked.drain(..=index);
             return None;
         }
         if self.asked.is_empty() {
@@ -170,6 +171,17 @@ mod tests {
         }
         assert!(routing.on);
         assert_eq!(routing.before, device("a"));
+    }
+
+    #[test]
+    fn a_missing_confirmation_does_not_matter() {
+        let mut routing = Routing::default();
+        let _ = routing.heard(device("a"), true);
+        let _ = routing.switch(true);
+        let _ = routing.switch(false);
+        confirm(&mut routing, device("a"));
+        confirm(&mut routing, sluice());
+        assert!(routing.on, "someone else turned it on");
     }
 
     #[test]

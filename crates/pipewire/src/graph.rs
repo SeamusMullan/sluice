@@ -65,6 +65,9 @@ pub struct Graph {
     pub own: Option<Own>,
     /// The default device, as the session manager worked it out.
     pub default: Option<String>,
+    /// The default device that someone chose. The session manager uses it
+    /// whenever it is there.
+    pub configured: Option<String>,
     /// The last default that was not Sluice.
     pub last_default: Option<String>,
 }
@@ -195,7 +198,10 @@ impl Graph {
         let system = if self.is_default() {
             [target.before.as_ref(), self.last_default.as_ref()]
         } else {
-            [self.default.as_ref(), None]
+            // The two should agree soon. But PipeWire does not repeat a change
+            // that it announced while some other program was just connecting,
+            // so either may be out of date.
+            [self.configured.as_ref(), self.default.as_ref()]
         };
         for name in system.into_iter().flatten() {
             if let Some(id) = safe(name).or_else(|| self.behind(name)) {
@@ -217,8 +223,10 @@ impl Graph {
     /// The session manager remembers devices that were chosen before, and goes
     /// back to them. This tells whether it went back to Sluice although Sluice
     /// is not chosen, and could have picked something else.
-    pub fn is_default_by_accident(&self, configured: Option<&str>) -> bool {
-        self.is_default() && configured != Some(SINK_NAME) && self.sinks().next().is_some()
+    pub fn is_default_by_accident(&self) -> bool {
+        self.is_default()
+            && self.configured.as_deref() != Some(SINK_NAME)
+            && self.sinks().next().is_some()
     }
 }
 
@@ -295,6 +303,15 @@ mod tests {
     }
 
     #[test]
+    fn a_new_default_counts_even_if_only_half_of_the_news_arrives() {
+        let mut graph = graph();
+        graph.configured = Some("b".into());
+        assert_eq!(graph.aim(&Target::default()), Aim::At(2));
+        graph.configured = Some("gone".into());
+        assert_eq!(graph.aim(&Target::default()), Aim::At(1));
+    }
+
+    #[test]
     fn follows_the_system_unless_told_otherwise() {
         let mut graph = graph();
         let follow = Target::default();
@@ -368,11 +385,15 @@ mod tests {
     #[test]
     fn notices_when_the_session_manager_goes_back_to_sluice() {
         let mut graph = graph();
-        assert!(!graph.is_default_by_accident(None));
+        graph.configured = None;
+        assert!(!graph.is_default_by_accident());
         graph.set_default(Some(SINK_NAME.into()));
-        assert!(graph.is_default_by_accident(Some("gone")));
-        assert!(!graph.is_default_by_accident(Some(SINK_NAME)));
+        graph.configured = Some("gone".into());
+        assert!(graph.is_default_by_accident());
+        graph.configured = Some(SINK_NAME.into());
+        assert!(!graph.is_default_by_accident());
         graph.nodes.retain(|id, _| *id >= SLUICE);
-        assert!(!graph.is_default_by_accident(Some("gone")), "no choice");
+        graph.configured = Some("gone".into());
+        assert!(!graph.is_default_by_accident(), "no choice");
     }
 }

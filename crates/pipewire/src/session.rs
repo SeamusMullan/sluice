@@ -120,7 +120,6 @@ struct Session {
     _context: ContextRc,
 
     graph: Graph,
-    configured: Option<String>,
     first_sync: i32,
     /// Audio has been asked for.
     asked: bool,
@@ -276,7 +275,7 @@ impl<'a> Server<'a> {
                     // The session manager has gone. A new one starts afresh.
                     session.default = None;
                     session.aimed = None;
-                    session.configured = None;
+                    session.graph.configured = None;
                     session.graph.set_default(None);
                 }
             }
@@ -343,7 +342,6 @@ impl Session {
             core,
             _context: context,
             graph: Graph::default(),
-            configured: None,
             first_sync,
             asked: false,
             aimed: None,
@@ -424,10 +422,10 @@ impl Session {
             self.graph.set_default(name.clone());
         }
         if key.is_none_or(|key| key == CONFIGURED) {
-            self.configured = name;
+            self.graph.configured = name;
             if self.default.as_ref().is_some_and(|bound| bound.ready) {
                 report(Report::Default {
-                    name: self.configured.clone(),
+                    name: self.graph.configured.clone(),
                     first: false,
                 });
             }
@@ -440,7 +438,7 @@ impl Session {
         {
             bound.ready = true;
             report(Report::Default {
-                name: self.configured.clone(),
+                name: self.graph.configured.clone(),
                 first: true,
             });
         }
@@ -470,8 +468,8 @@ impl Session {
     }
 
     fn correct_accident(&mut self) {
-        let configured = self.configured.clone();
-        if !self.graph.is_default_by_accident(configured.as_deref()) {
+        let configured = self.graph.configured.clone();
+        if !self.graph.is_default_by_accident() {
             self.accident = Accident::None;
             return;
         }
