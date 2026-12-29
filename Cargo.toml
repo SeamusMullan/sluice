@@ -38,6 +38,8 @@ iced = { version = "0.14", features = ["advanced", "canvas"] }
 png = "0.18"
 realfft = "3"
 sluice-dsp = { workspace = true }
+sluice-engine = { workspace = true }
+sluice-protocol = { workspace = true }
 
 [dev-dependencies]
 # Must track the naga that iced's wgpu uses, so tests validate what will run.
@@ -51,6 +53,12 @@ workspace = true
 opt-level = 2
 
 [profile.dev.package.sluice-dsp]
+opt-level = 2
+
+[profile.dev.package.sluice-platform]
+opt-level = 2
+
+[profile.dev.package.sluice-pipewire]
 opt-level = 2
 
 [profile.release]

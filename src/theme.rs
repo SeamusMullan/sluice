@@ -2,7 +2,7 @@
 
 use iced::theme::Palette;
 use iced::widget::canvas::{Frame, Path, Stroke};
-use iced::widget::{button, container};
+use iced::widget::{button, container, overlay, pick_list};
 use iced::{Background, Border, Color, Point, Theme, color};
 
 pub const INK: Color = color!(0x060d14);
@@ -45,6 +45,38 @@ pub fn menu(_: &Theme) -> container::Style {
     container::Style {
         border: border(LINE),
         ..container::Style::default().background(PANEL)
+    }
+}
+
+/// Dims what is behind a notice.
+pub fn veil(_: &Theme) -> container::Style {
+    container::Style::default().background(INK.scale_alpha(0.6))
+}
+
+/// The list of output devices, closed.
+pub fn pick(_: &Theme, status: pick_list::Status) -> pick_list::Style {
+    let edge = match status {
+        pick_list::Status::Active => LINE,
+        _ => AQUA,
+    };
+    pick_list::Style {
+        text_color: TEXT,
+        placeholder_color: MUTED,
+        handle_color: MUTED,
+        background: RAISED.into(),
+        border: border(edge),
+    }
+}
+
+/// The list of output devices, open.
+pub fn pick_menu(_: &Theme) -> overlay::menu::Style {
+    overlay::menu::Style {
+        background: PANEL.into(),
+        border: border(LINE),
+        text_color: TEXT,
+        selected_text_color: FOAM,
+        selected_background: RAISED.into(),
+        shadow: iced::Shadow::default(),
     }
 }
 

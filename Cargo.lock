@@ -3047,6 +3047,8 @@ dependencies = [
  "png",
  "realfft",
  "sluice-dsp",
+ "sluice-engine",
+ "sluice-protocol",
 ]
 
 [[package]]
