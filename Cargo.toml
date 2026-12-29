@@ -1,0 +1,27 @@
+[package]
+name = "sluice"
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.89"
+description = "Shader-first system audio effects. Early prototype."
+license = "GPL-3.0-or-later"
+repository = "https://github.com/SeamusMullan/sluice"
+publish = false
+
+[dependencies]
+bytemuck = "1"
+iced = { version = "0.14", features = ["advanced", "canvas"] }
+png = "0.18"
+
+[dev-dependencies]
+# Must track the naga that iced's wgpu uses, so tests validate what will run.
+naga = { version = "27", features = ["wgsl-in"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
