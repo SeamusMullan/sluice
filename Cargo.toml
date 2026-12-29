@@ -1,26 +1,44 @@
+[workspace]
+members = ["crates/dsp"]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.89"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/SeamusMullan/sluice"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
 [package]
 name = "sluice"
 version = "0.0.1"
-edition = "2024"
-rust-version = "1.89"
+edition.workspace = true
+rust-version.workspace = true
 description = "Shader-first system audio effects. Early prototype."
-license = "GPL-3.0-or-later"
-repository = "https://github.com/SeamusMullan/sluice"
+license.workspace = true
+repository.workspace = true
 publish = false
 
 [dependencies]
 bytemuck = "1"
 iced = { version = "0.14", features = ["advanced", "canvas"] }
 png = "0.18"
+realfft = "3"
+sluice-dsp = { path = "crates/dsp" }
 
 [dev-dependencies]
 # Must track the naga that iced's wgpu uses, so tests validate what will run.
 naga = { version = "27", features = ["wgsl-in"] }
 
-[lints.rust]
-unsafe_code = "forbid"
+[lints]
+workspace = true
 
+# Real-time audio is too slow without optimisation, even while debugging.
 [profile.dev.package."*"]
+opt-level = 2
+
+[profile.dev.package.sluice-dsp]
 opt-level = 2
 
 [profile.release]

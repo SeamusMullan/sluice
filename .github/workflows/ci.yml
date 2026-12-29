@@ -23,7 +23,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: rustup toolchain install stable --profile minimal --component rustfmt
-      - run: cargo fmt --check
+      - run: cargo fmt --all --check
 
   check:
     name: ${{ matrix.task.name }} (${{ matrix.os }})
@@ -35,9 +35,9 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
         task:
           - name: lint
-            run: cargo clippy --locked --all-targets -- -D warnings
+            run: cargo clippy --locked --workspace --all-targets -- -D warnings
           - name: test and build
-            run: cargo test --locked && cargo build --locked
+            run: cargo test --locked --workspace && cargo build --locked
     steps:
       - uses: actions/checkout@v7
       - run: rustup toolchain install stable --profile minimal --component clippy

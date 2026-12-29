@@ -1,0 +1,12 @@
+[package]
+name = "sluice-dsp"
+version = "0.0.1"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Sluice's built-in audio effects. No UI and no audio I/O."
+publish = false
+
+[lints]
+workspace = true

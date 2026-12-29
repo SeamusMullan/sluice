@@ -1,8 +1,9 @@
 //! Colours and widget styles.
 
 use iced::theme::Palette;
-use iced::widget::{button, container, pick_list, text_input};
-use iced::{Background, Border, Color, Theme, color};
+use iced::widget::canvas::{Frame, Path, Stroke};
+use iced::widget::{button, container};
+use iced::{Background, Border, Color, Point, Theme, color};
 
 pub const INK: Color = color!(0x060d14);
 pub const PANEL: Color = color!(0x0a141d);
@@ -40,35 +41,41 @@ pub fn panel(_: &Theme) -> container::Style {
     container::Style::default().background(PANEL)
 }
 
-pub fn input(_: &Theme, status: text_input::Status) -> text_input::Style {
-    let edge = match status {
-        text_input::Status::Focused { .. } => AQUA,
-        text_input::Status::Hovered => MUTED,
-        _ => LINE,
-    };
-    text_input::Style {
-        background: Background::Color(RAISED),
-        border: border(edge),
-        icon: MUTED,
-        placeholder: MUTED,
-        value: TEXT,
-        selection: AQUA.scale_alpha(0.35),
+pub fn menu(_: &Theme) -> container::Style {
+    container::Style {
+        border: border(LINE),
+        ..container::Style::default().background(PANEL)
     }
 }
 
-pub fn dropdown(_: &Theme, status: pick_list::Status) -> pick_list::Style {
-    let edge = match status {
-        pick_list::Status::Opened { .. } => AQUA,
-        pick_list::Status::Hovered => MUTED,
-        pick_list::Status::Active => LINE,
+/// Quiet buttons: menu entries, back, undo.
+pub fn plain(_: &Theme, status: button::Status) -> button::Style {
+    let (background, text_color) = match status {
+        button::Status::Hovered | button::Status::Pressed => (Some(RAISED.into()), FOAM),
+        _ => (None, TEXT),
     };
-    pick_list::Style {
-        text_color: TEXT,
-        placeholder_color: MUTED,
-        handle_color: MUTED,
-        background: Background::Color(RAISED),
-        border: border(edge),
+    button::Style {
+        background,
+        text_color,
+        border: Border::default().rounded(6),
+        ..button::Style::default()
     }
+}
+
+/// A round handle on a curve.
+pub fn handle(frame: &mut Frame, at: Point, selected: bool, active: bool, alpha: f32) {
+    if active || selected {
+        let (radius, glow) = if active { (18.0, 0.30) } else { (14.0, 0.18) };
+        frame.fill(&Path::circle(at, radius), AMBER.scale_alpha(glow * alpha));
+    }
+    let fill = if selected { AMBER } else { FOAM };
+    frame.fill(&Path::circle(at, 7.0), fill.scale_alpha(alpha));
+    frame.stroke(
+        &Path::circle(at, 7.0),
+        Stroke::default()
+            .with_width(2.0)
+            .with_color(INK.scale_alpha(alpha)),
+    );
 }
 
 /// The button that opens and shuts the gate.

@@ -1,8 +1,11 @@
-//! Parametric EQ maths: biquad designs and their frequency response.
+//! Parametric equaliser: biquad designs, their frequency response, and a
+//! stereo processor that follows changes without clicks.
 //!
 //! Filter designs follow Robert Bristow-Johnson's Audio EQ Cookbook.
 
 use std::f64::consts::TAU;
+
+use crate::{Frame, smoothing};
 
 pub const MIN_FREQ: f32 = 20.0;
 pub const MAX_FREQ: f32 = 20_000.0;
@@ -109,6 +112,108 @@ impl Band {
     }
 }
 
+/// Time constant for following a control as it moves.
+const GLIDE_SECONDS: f32 = 0.015;
+
+/// One band's filter, with separate memory for left and right.
+#[derive(Debug, Clone)]
+struct Filter {
+    /// Where the band is now, on its way to the setting.
+    current: Band,
+    b: [f64; 3],
+    a: [f64; 2],
+    memory: [[f64; 2]; 2],
+}
+
+impl Filter {
+    fn new(band: Band, sample_rate: f32) -> Self {
+        let mut filter = Self {
+            current: band,
+            b: [0.0; 3],
+            a: [0.0; 2],
+            memory: [[0.0; 2]; 2],
+        };
+        filter.design(sample_rate);
+        filter
+    }
+
+    fn design(&mut self, sample_rate: f32) {
+        // Above this the bilinear transform has no room left.
+        let mut band = self.current;
+        band.freq = band.freq.min(sample_rate * 0.49);
+        let (b, [a0, a1, a2]) = band.coefficients(f64::from(sample_rate));
+        self.b = b.map(|c| c / a0);
+        self.a = [a1 / a0, a2 / a0];
+    }
+
+    fn glide(&mut self, target: &Band, amount: f32, sample_rate: f32) {
+        if self.current == *target {
+            return;
+        }
+        let octaves = (target.freq / self.current.freq).log2();
+        let gain = target.gain_db - self.current.gain_db;
+        let q = target.q / self.current.q;
+        if self.current.shape != target.shape
+            || (octaves.abs() < 1e-4 && gain.abs() < 1e-3 && (q - 1.0).abs() < 1e-4)
+        {
+            self.current = *target;
+        } else {
+            self.current.freq *= (octaves * amount).exp2();
+            self.current.gain_db += gain * amount;
+            self.current.q *= q.powf(amount);
+        }
+        self.design(sample_rate);
+    }
+
+    /// Transposed direct form II.
+    fn tick(&mut self, frame: [f64; 2]) -> [f64; 2] {
+        let mut out = [0.0; 2];
+        for ((x, y), [s1, s2]) in frame.into_iter().zip(&mut out).zip(&mut self.memory) {
+            *y = self.b[0] * x + *s1;
+            *s1 = self.b[1] * x - self.a[0] * *y + *s2;
+            *s2 = self.b[2] * x - self.a[1] * *y;
+        }
+        out
+    }
+}
+
+/// Stereo equaliser. Change `bands` at any time; the sound glides to match.
+#[derive(Debug, Clone)]
+pub struct Equaliser {
+    pub bands: Vec<Band>,
+    filters: Vec<Filter>,
+    sample_rate: f32,
+    glide: f32,
+}
+
+impl Equaliser {
+    pub fn new(bands: Vec<Band>, sample_rate: f32) -> Self {
+        Self {
+            filters: bands.iter().map(|b| Filter::new(*b, sample_rate)).collect(),
+            bands,
+            sample_rate,
+            glide: smoothing(GLIDE_SECONDS, sample_rate / crate::CONTROL_FRAMES as f32),
+        }
+    }
+
+    pub(crate) fn control(&mut self) {
+        self.filters.truncate(self.bands.len());
+        for (i, band) in self.bands.iter().enumerate() {
+            match self.filters.get_mut(i) {
+                Some(filter) => filter.glide(band, self.glide, self.sample_rate),
+                None => self.filters.push(Filter::new(*band, self.sample_rate)),
+            }
+        }
+    }
+
+    pub(crate) fn tick(&mut self, frame: Frame) -> Frame {
+        self.filters
+            .iter_mut()
+            .fold(frame.map(f64::from), |frame, filter| filter.tick(frame))
+            .map(|x| x as f32)
+    }
+}
+
 /// Combined response of every band, in dB.
 pub fn total_response_db(bands: &[Band], freq: f32, sample_rate: f32) -> f32 {
     bands.iter().map(|b| b.response_db(freq, sample_rate)).sum()
@@ -170,6 +275,33 @@ mod tests {
         }
         close(freq_to_x(MIN_FREQ), 0.0, 1e-6);
         close(freq_to_x(MAX_FREQ), 1.0, 1e-6);
+    }
+
+    #[test]
+    fn processing_matches_the_drawn_curve() {
+        let bands = vec![
+            Band::new(Shape::LowShelf, 120.0, 5.0, 0.7),
+            Band::new(Shape::Peak, 1_000.0, -9.0, 2.0),
+            Band::new(Shape::HighShelf, 8_000.0, 4.0, 0.7),
+        ];
+        for freq in [50.0, 1_000.0, 3_000.0, 12_000.0] {
+            let mut eq = Equaliser::new(bands.clone(), FS);
+            let gain = crate::testing::sine_gain_db(freq, FS, |frame| eq.tick(frame));
+            close(gain, total_response_db(&bands, freq, FS), 0.05);
+        }
+    }
+
+    #[test]
+    fn moving_a_band_glides_to_the_new_setting() {
+        let mut eq = Equaliser::new(vec![Band::new(Shape::Peak, 200.0, -12.0, 1.0)], FS);
+        eq.bands[0] = Band::new(Shape::Peak, 2_000.0, 12.0, 4.0);
+        eq.control();
+        let first = eq.filters[0].current;
+        assert!(first.freq < 300.0 && first.gain_db < 0.0, "{first:?}");
+        for _ in 0..FS as usize / crate::CONTROL_FRAMES {
+            eq.control();
+        }
+        assert_eq!(eq.filters[0].current, eq.bands[0]);
     }
 
     #[test]
