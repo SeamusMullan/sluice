@@ -1,0 +1,27 @@
+[package]
+name = "sluice-engine"
+version = "0.0.1"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Sluice's audio engine. Runs without a window."
+publish = false
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["process"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+signal-hook = "0.3"
+sluice-dsp = { workspace = true }
+sluice-platform = { workspace = true }
+sluice-protocol = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+sluice-pipewire = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+pipewire = { version = "0.10", features = ["v0_3_50"] }
+
+[lints]
+workspace = true
