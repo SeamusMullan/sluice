@@ -1,0 +1,17 @@
+[package]
+name = "sluice-protocol"
+version = "0.0.1"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "What Sluice's interface and engine say to each other."
+publish = false
+
+[dependencies]
+postcard = { workspace = true }
+serde = { workspace = true }
+sluice-dsp = { workspace = true }
+
+[lints]
+workspace = true

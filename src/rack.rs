@@ -1,17 +1,14 @@
-//! The chain of effects: what is in it, how sound runs through it, and where
+//! The chain of effects as the interface shows it: what is in it, and where
 //! each effect sits on screen.
+//!
+//! The sound runs elsewhere, in the engine or in the demo. Every change made
+//! here is also left in the outbox as a [`Command`] for whichever that is.
 
 use iced::{Rectangle, Size};
-use sluice_dsp::eq::{Band, Shape};
-use sluice_dsp::tune::Tune;
-use sluice_dsp::{
-    Compressor, Effect, Equaliser, Limiter, SILENCE_DB, Slot, compressor, limiter, peak, to_db,
-};
+use sluice_dsp::{Edit, Kind, MAX_STAGES, SILENCE_DB, Settings, StageId, to_db};
+use sluice_protocol::{Block, Command, Meters, Model};
 
-use crate::meter::{Meter, SAMPLE_RATE, ease, fall};
-
-/// Most effects at once. Must match `MAX_CHAMBERS` in `water.wgsl`.
-pub const MAX_STAGES: usize = 8;
+use crate::meter::{Meter, Side, ease, fall};
 
 /// Space left and right of the chain, where sound enters and leaves.
 pub const MARGIN: f32 = 52.0;
@@ -20,66 +17,13 @@ pub const GAP: f32 = 36.0;
 /// Width of an effect while another one is open.
 const SLIVER: f32 = 60.0;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Kind {
-    Equaliser,
-    Compressor,
-    Limiter,
-}
-
-impl Kind {
-    pub const ALL: [Self; 3] = [Self::Equaliser, Self::Compressor, Self::Limiter];
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Equaliser => "Equaliser",
-            Self::Compressor => "Compressor",
-            Self::Limiter => "Limiter",
-        }
-    }
-
-    /// A neutral effect that is ready to adjust.
-    fn effect(self) -> Effect {
-        match self {
-            Self::Equaliser => Effect::Equaliser(Equaliser::new(
-                vec![
-                    Band::new(Shape::LowShelf, 90.0, 0.0, 0.7),
-                    Band::new(Shape::Peak, 320.0, 0.0, 1.0),
-                    Band::new(Shape::Peak, 1_200.0, 0.0, 1.0),
-                    Band::new(Shape::Peak, 3_800.0, 0.0, 1.0),
-                    Band::new(Shape::HighShelf, 10_000.0, 0.0, 0.7),
-                ],
-                SAMPLE_RATE,
-            )),
-            Self::Compressor => Effect::Compressor(Compressor::new(
-                compressor::Settings::default(),
-                SAMPLE_RATE,
-            )),
-            Self::Limiter => {
-                Effect::Limiter(Limiter::new(limiter::Settings::default(), SAMPLE_RATE))
-            }
-        }
-    }
-}
-
-/// Stays with an effect however often the chain is reordered.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct StageId(u32);
-
-/// A change to one effect's settings.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Edit {
-    SelectBand(usize),
-    Band(usize, Band),
-    Compressor(compressor::Settings),
-    Limiter(limiter::Settings),
-}
-
 pub struct Stage {
     pub id: StageId,
-    pub slot: Slot,
+    pub settings: Settings,
     pub meter: Meter,
     pub bypassed: bool,
+    /// Lets sound through unchanged, by its own switch or by the one for all.
+    pub idle: bool,
     /// The equaliser band being edited.
     pub selected: usize,
     /// Animated position, in pixels.
@@ -92,16 +36,17 @@ pub struct Stage {
 }
 
 impl Stage {
-    fn new(id: StageId, effect: Effect) -> Self {
-        let meter = match effect {
-            Effect::Equaliser(_) => Meter::spectra(),
-            Effect::Compressor(_) | Effect::Limiter(_) => Meter::levels(),
+    fn new(stage: sluice_dsp::Stage) -> Self {
+        let meter = match stage.settings.kind() {
+            Kind::Equaliser => Meter::spectra(),
+            Kind::Compressor | Kind::Limiter => Meter::levels(),
         };
         Self {
-            id,
-            slot: Slot::new(effect, SAMPLE_RATE),
+            id: stage.id,
+            settings: stage.settings,
             meter,
-            bypassed: false,
+            bypassed: stage.bypassed,
+            idle: stage.bypassed,
             selected: 0,
             x: 0.0,
             width: 0.0,
@@ -111,10 +56,14 @@ impl Stage {
     }
 
     pub fn kind(&self) -> Kind {
-        match self.slot.effect {
-            Effect::Equaliser(_) => Kind::Equaliser,
-            Effect::Compressor(_) => Kind::Compressor,
-            Effect::Limiter(_) => Kind::Limiter,
+        self.settings.kind()
+    }
+
+    fn plain(&self) -> sluice_dsp::Stage {
+        sluice_dsp::Stage {
+            id: self.id,
+            settings: self.settings.clone(),
+            bypassed: self.bypassed,
         }
     }
 }
@@ -135,16 +84,17 @@ pub struct Rack {
     pub input_db: f32,
     pub output_db: f32,
     pub area: Size,
+    pub sample_rate: f32,
+    /// Loudest samples since the last picture.
+    loudest: (f32, f32),
     removed: Option<(usize, Stage)>,
-    next_id: u32,
-    tune: Tune,
-    /// Fraction of an audio frame left over from the last picture.
-    owed: f32,
+    /// What was changed here, for whatever runs the sound.
+    pub outbox: Vec<Command>,
 }
 
-impl Rack {
-    pub fn new() -> Self {
-        let mut rack = Self {
+impl Default for Rack {
+    fn default() -> Self {
+        Self {
             stages: Vec::new(),
             focused: None,
             dragged: None,
@@ -154,31 +104,85 @@ impl Rack {
             input_db: SILENCE_DB,
             output_db: SILENCE_DB,
             area: Size::ZERO,
+            sample_rate: 48_000.0,
+            loudest: (0.0, 0.0),
             removed: None,
-            next_id: 0,
-            tune: Tune::new(SAMPLE_RATE),
-            owed: 0.0,
-        };
-        for kind in Kind::ALL {
-            rack.add(rack.stages.len(), kind);
+            outbox: Vec::new(),
         }
-        // Settings that give each effect something to show on the demo tune.
-        for stage in &mut rack.stages {
-            match &mut stage.slot.effect {
-                Effect::Equaliser(eq) => {
-                    for (band, gain) in eq.bands.iter_mut().zip([3.0, -4.0, 0.0, 4.5, 3.0]) {
-                        band.set_gain(gain);
-                    }
-                    stage.selected = 3;
-                }
-                Effect::Compressor(compressor) => {
-                    compressor.settings.threshold_db = -22.0;
-                    compressor.settings.makeup_db = 7.0;
-                }
-                Effect::Limiter(limiter) => limiter.settings.drive_db = 3.0,
+    }
+}
+
+impl Rack {
+    /// Shows the chain that is really running. Effects that are already here
+    /// stay as they are on screen, and move if they have to.
+    pub fn show(&mut self, model: &Model) {
+        let had_any = !self.stages.is_empty();
+        let mut before = std::mem::take(&mut self.stages);
+        for wanted in &model.stages {
+            let known = before
+                .iter()
+                .position(|stage| stage.id == wanted.id && stage.kind() == wanted.settings.kind());
+            if let Some(index) = known {
+                let mut stage = before.swap_remove(index);
+                stage.settings.clone_from(&wanted.settings);
+                stage.bypassed = wanted.bypassed;
+                self.stages.push(stage);
+            } else {
+                self.insert(self.stages.len(), Stage::new(wanted.clone()));
             }
         }
-        rack
+        let gone = |id: &StageId| model.index(*id).is_none();
+        self.focused = self.focused.filter(|id| !gone(id));
+        self.dragged = self.dragged.filter(|id| !gone(id));
+        self.open = model.switches.open;
+        self.bypass_all = model.switches.bypass_all;
+        if !had_any {
+            self.resize(self.area);
+        }
+    }
+
+    /// Takes in the sound before and after each effect.
+    pub fn hear(&mut self, meters: &Meters, block: &Block) {
+        self.sample_rate = meters.sample_rate as f32;
+        let last = block.peaks.len() - 1;
+        self.loudest.0 = self.loudest.0.max(block.peaks[0]);
+        self.loudest.1 = self.loudest.1.max(block.peaks[last]);
+        let side = |point: usize| Side {
+            peak: block.peaks[point],
+            sound: block.sound(point),
+        };
+        for stage in &mut self.stages {
+            // An effect that was only just added is not in there yet.
+            if let Some(index) = meters.stages.iter().position(|id| *id == stage.id) {
+                stage.meter.push(
+                    self.sample_rate,
+                    side(index),
+                    side(index + 1),
+                    block.reductions[index],
+                );
+            }
+        }
+    }
+
+    /// Lets time pass without sound, for one block.
+    pub fn hear_nothing(&mut self) {
+        let silence = Side {
+            peak: 0.0,
+            sound: None,
+        };
+        for stage in &mut self.stages {
+            stage.meter.push(self.sample_rate, silence, silence, 0.0);
+        }
+    }
+
+    pub fn set_open(&mut self, open: bool) {
+        self.open = open;
+        self.outbox.push(Command::Open(open));
+    }
+
+    pub fn set_bypass_all(&mut self, on: bool) {
+        self.bypass_all = on;
+        self.outbox.push(Command::BypassAll(on));
     }
 
     pub fn index(&self, id: StageId) -> Option<usize> {
@@ -199,16 +203,22 @@ impl Rack {
 
     /// Adds a new effect so that it ends up at `index`.
     pub fn add(&mut self, index: usize, kind: Kind) {
-        let id = StageId(self.next_id);
-        self.next_id += 1;
-        self.insert(index, Stage::new(id, kind.effect()));
+        let removed = self.removed.iter().map(|(_, stage)| stage);
+        let ids = self.stages.iter().chain(removed).map(|stage| stage.id.0);
+        let id = StageId(ids.max().map_or(0, |id| id.wrapping_add(1)));
+        self.insert_new(index, Stage::new(sluice_dsp::Stage::new(id, kind)));
+    }
+
+    fn insert_new(&mut self, index: usize, stage: Stage) {
+        if !self.is_full() {
+            let index = index.min(self.stages.len());
+            let command = Command::Insert(index as u8, stage.plain());
+            self.outbox.push(command);
+            self.insert(index, stage);
+        }
     }
 
     fn insert(&mut self, index: usize, mut stage: Stage) {
-        if self.is_full() {
-            return;
-        }
-        let index = index.min(self.stages.len());
         // Grow out of the gap it was put in.
         stage.x = match index.checked_sub(1) {
             Some(before) => self.stages[before].x + self.stages[before].width + GAP / 2.0,
@@ -222,6 +232,7 @@ impl Rack {
     pub fn remove(&mut self, id: StageId) {
         if let Some(index) = self.index(id) {
             self.removed = Some((index, self.stages.remove(index)));
+            self.outbox.push(Command::Remove(id));
             self.focused = self.focused.filter(|focused| *focused != id);
             self.dragged = self.dragged.filter(|dragged| *dragged != id);
         }
@@ -235,13 +246,15 @@ impl Rack {
         if self.can_undo_remove()
             && let Some((index, stage)) = self.removed.take()
         {
-            self.insert(index, stage);
+            self.insert_new(index, stage);
         }
     }
 
     pub fn toggle_bypass(&mut self, id: StageId) {
         if let Some(stage) = self.get_mut(id) {
             stage.bypassed = !stage.bypassed;
+            let command = Command::Bypass(id, stage.bypassed);
+            self.outbox.push(command);
         }
     }
 
@@ -255,68 +268,39 @@ impl Rack {
         let pitch = self.stage_width() + GAP;
         let to = ((x - MARGIN) / pitch).round().max(0.0) as usize;
         let to = to.min(self.stages.len() - 1);
-        let stage = self.stages.remove(from);
-        self.stages.insert(to, stage);
+        if from != to {
+            let stage = self.stages.remove(from);
+            self.stages.insert(to, stage);
+            self.outbox.push(Command::Move(id, to as u8));
+        }
+    }
+
+    pub fn select_band(&mut self, id: StageId, band: usize) {
+        if let Some(stage) = self.get_mut(id)
+            && matches!(&stage.settings, Settings::Equaliser(bands) if band < bands.len())
+        {
+            stage.selected = band;
+        }
     }
 
     pub fn edit(&mut self, id: StageId, edit: Edit) {
-        let Some(stage) = self.get_mut(id) else {
-            return;
-        };
-        match (&mut stage.slot.effect, edit) {
-            (Effect::Equaliser(eq), Edit::SelectBand(band)) if band < eq.bands.len() => {
-                stage.selected = band;
+        if let Some(stage) = self.get_mut(id)
+            && edit.apply(&mut stage.settings)
+        {
+            if let Edit::Band(band, _) = edit {
+                stage.selected = band.into();
             }
-            (Effect::Equaliser(eq), Edit::Band(index, new)) => {
-                if let Some(band) = eq.bands.get_mut(index) {
-                    band.set_freq(new.freq);
-                    band.set_gain(new.gain_db);
-                    band.set_q(new.q);
-                    stage.selected = index;
-                }
-            }
-            (Effect::Compressor(effect), Edit::Compressor(new)) => {
-                effect.settings = compressor::Settings {
-                    threshold_db: within(new.threshold_db, compressor::THRESHOLD_DB),
-                    ratio: within(new.ratio, compressor::RATIO),
-                    knee_db: within(new.knee_db, compressor::KNEE_DB),
-                    attack_ms: within(new.attack_ms, compressor::ATTACK_MS),
-                    release_ms: within(new.release_ms, compressor::RELEASE_MS),
-                    makeup_db: within(new.makeup_db, compressor::MAKEUP_DB),
-                };
-            }
-            (Effect::Limiter(effect), Edit::Limiter(new)) => {
-                effect.settings = limiter::Settings {
-                    drive_db: within(new.drive_db, limiter::DRIVE_DB),
-                    ceiling_db: within(new.ceiling_db, limiter::CEILING_DB),
-                    release_ms: within(new.release_ms, limiter::RELEASE_MS),
-                };
-            }
-            _ => {}
+            self.outbox.push(Command::Edit(id, edit));
         }
     }
 
-    /// Runs `dt` seconds of the demo tune through the chain and moves everything on.
+    /// Moves everything on by `dt` seconds.
     pub fn advance(&mut self, dt: f32) {
         ease(&mut self.gate, if self.open { 1.0 } else { 0.0 }, 5.0, dt);
         for stage in &mut self.stages {
-            stage.slot.bypassed = stage.bypassed || self.bypass_all;
+            stage.idle = stage.bypassed || self.bypass_all;
         }
-
-        self.owed += dt * SAMPLE_RATE;
-        let frames = self.owed as usize;
-        self.owed -= frames as f32;
-        let (mut loudest_in, mut loudest_out) = (0.0f32, 0.0f32);
-        for _ in 0..frames {
-            let mut frame = self.tune.next_frame().map(|x| x * self.gate);
-            loudest_in = loudest_in.max(peak(frame));
-            for stage in &mut self.stages {
-                let before = frame;
-                frame = stage.slot.tick(before);
-                stage.meter.push(before, frame, stage.slot.reduction_db());
-            }
-            loudest_out = loudest_out.max(peak(frame));
-        }
+        let (loudest_in, loudest_out) = std::mem::take(&mut self.loudest);
         fall(&mut self.input_db, to_db(loudest_in), 20.0, dt);
         fall(&mut self.output_db, to_db(loudest_out), 20.0, dt);
 
@@ -324,7 +308,7 @@ impl Rack {
         for index in 0..self.stages.len() {
             let width = self.target_width(index);
             let stage = &mut self.stages[index];
-            stage.meter.refresh(dt);
+            stage.meter.refresh(self.sample_rate, dt);
             if self.dragged != Some(stage.id) {
                 ease(&mut stage.x, left, 14.0, dt);
             }
@@ -335,7 +319,7 @@ impl Rack {
                 0.0
             };
             ease(&mut stage.focus, focus, 10.0, dt);
-            let alive = if stage.slot.bypassed { 0.0 } else { 1.0 };
+            let alive = if stage.idle { 0.0 } else { 1.0 };
             ease(&mut stage.alive, alive, 10.0, dt);
             left += width + GAP;
         }
@@ -395,17 +379,15 @@ impl Rack {
     }
 }
 
-fn within(value: f32, range: std::ops::RangeInclusive<f32>) -> f32 {
-    value.clamp(*range.start(), *range.end())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use Kind::{Compressor as C, Equaliser as E, Limiter as L};
+    use sluice_dsp::{compressor, limiter};
 
     fn rack() -> Rack {
-        let mut rack = Rack::new();
+        let mut rack = Rack::default();
+        rack.show(&Model::neutral());
         rack.resize(Size::new(1_200.0, 600.0));
         rack
     }
@@ -462,8 +444,8 @@ mod tests {
         assert_eq!((kinds(&rack), rack.focused), (vec![E, L], None));
         rack.undo_remove();
         assert_eq!(kinds(&rack), [E, C, L]);
-        assert!(matches!(&rack.stages[1].slot.effect,
-            Effect::Compressor(c) if c.settings == settings));
+        assert!(matches!(&rack.stages[1].settings,
+            Settings::Compressor(c) if *c == settings));
         assert!(!rack.can_undo_remove());
     }
 
@@ -492,32 +474,44 @@ mod tests {
             release_ms: 0.0,
         };
         rack.edit(eq, Edit::Limiter(wild));
-        rack.edit(eq, Edit::SelectBand(77));
+        rack.select_band(eq, 3);
+        rack.select_band(eq, 77);
         rack.edit(limiter, Edit::Limiter(wild));
         assert_eq!(rack.stages[0].selected, 3);
-        let Effect::Limiter(effect) = &rack.stages[2].slot.effect else {
+        let Settings::Limiter(now) = &rack.stages[2].settings else {
             panic!("third stage is a limiter");
         };
-        assert_eq!(
-            (effect.settings.drive_db, effect.settings.ceiling_db),
-            (24.0, 0.0)
-        );
+        assert_eq!((now.drive_db, now.ceiling_db), (24.0, 0.0));
     }
 
     #[test]
-    fn effects_and_switches_change_the_output() {
+    fn whoever_gets_the_commands_ends_up_with_the_same_chain() {
         let mut rack = rack();
-        run(&mut rack, 3.0);
-        assert!(rack.output_db <= -1.0 + 1e-3, "limiter holds its ceiling");
-        assert!(rack.stages[1].meter.reduction_db > 1.0);
+        let mut model = Model::neutral();
+        let (eq, compressor) = (rack.stages[0].id, rack.stages[1].id);
+        rack.add(1, L);
+        rack.drag(eq, 900.0);
+        rack.toggle_bypass(compressor);
+        rack.set_bypass_all(true);
+        rack.set_open(false);
+        rack.edit(compressor, Edit::Limiter(limiter::Settings::default()));
+        rack.remove(compressor);
+        rack.add(9, E);
+        rack.undo_remove();
+        let before = rack.stages[0].x;
+        for command in rack.outbox.drain(..) {
+            model.apply(&command);
+        }
+        let shown: Vec<_> = rack.stages.iter().map(Stage::plain).collect();
+        assert_eq!(model.stages, shown);
+        assert_eq!(model.switches.open, rack.open);
+        assert_eq!(model.switches.bypass_all, rack.bypass_all);
 
-        rack.bypass_all = true;
-        run(&mut rack, 3.0);
-        assert!((rack.output_db - rack.input_db).abs() < 0.6);
-        assert!(!rack.stages[1].bypassed, "own switches stay as they were");
-
-        rack.open = false;
-        run(&mut rack, 8.0);
-        assert!(rack.output_db < -80.0);
+        rack.show(&model);
+        assert_eq!(rack.stages[0].x, before, "nothing jumps");
+        assert!(rack.outbox.is_empty(), "showing is not changing");
+        rack.focused = Some(eq);
+        rack.show(&Model::default());
+        assert_eq!((rack.stages.len(), rack.focused), (0, None));
     }
 }

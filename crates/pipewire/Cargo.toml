@@ -1,0 +1,22 @@
+[package]
+name = "sluice-pipewire"
+version = "0.0.1"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Plays Sluice's sound through PipeWire."
+publish = false
+
+# Empty on other systems, so that the whole workspace builds everywhere.
+[target.'cfg(target_os = "linux")'.dependencies]
+# The newest feature this uses is triggering a stream, from PipeWire 0.3.41.
+pipewire = { version = "0.10", features = ["v0_3_50"] }
+rtrb = { workspace = true }
+serde_json = { workspace = true }
+sluice-dsp = { workspace = true }
+sluice-platform = { workspace = true }
+sluice-protocol = { workspace = true }
+
+[lints]
+workspace = true

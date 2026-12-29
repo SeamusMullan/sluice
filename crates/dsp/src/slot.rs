@@ -1,6 +1,6 @@
 //! A place in the chain: one effect, and whether it is bypassed.
 
-use crate::{CONTROL_FRAMES, Compressor, Equaliser, Frame, Limiter, smoothing};
+use crate::{CONTROL_FRAMES, Compressor, Equaliser, Frame, Limiter, clean, smoothing};
 
 const BYPASS_GLIDE_SECONDS: f32 = 0.01;
 
@@ -12,6 +12,24 @@ pub enum Effect {
 }
 
 impl Effect {
+    /// Frames between a sound going in and coming out.
+    pub fn latency(&self) -> usize {
+        match self {
+            Self::Equaliser(_) | Self::Compressor(_) => 0,
+            Self::Limiter(effect) => effect.latency(),
+        }
+    }
+
+    /// Carries on from where `old` got to, with this effect's settings.
+    fn resume(&mut self, old: &Self) {
+        match (self, old) {
+            (Self::Equaliser(new), Self::Equaliser(old)) => new.resume(old),
+            (Self::Compressor(new), Self::Compressor(old)) => new.resume(old),
+            (Self::Limiter(new), Self::Limiter(old)) => new.resume(old),
+            _ => {}
+        }
+    }
+
     fn control(&mut self) {
         match self {
             Self::Equaliser(effect) => effect.control(),
@@ -60,6 +78,23 @@ impl Slot {
         }
     }
 
+    /// Starts out bypassed or not, without fading to it.
+    pub fn starting(effect: Effect, bypassed: bool, sample_rate: f32) -> Self {
+        Self {
+            bypassed,
+            mix: if bypassed { 0.0 } else { 1.0 },
+            ..Self::new(effect, sample_rate)
+        }
+    }
+
+    /// Carries on from where `old` got to, with this slot's settings. Never
+    /// allocates. Both must be the same kind and run at the same sample rate.
+    pub(crate) fn resume(&mut self, old: &Self) {
+        self.effect.resume(&old.effect);
+        self.mix = old.mix;
+        self.until_control = old.until_control;
+    }
+
     pub fn tick(&mut self, frame: Frame) -> Frame {
         if self.until_control == 0 {
             self.effect.control();
@@ -69,7 +104,7 @@ impl Slot {
 
         // One bad value from another program would otherwise stay in the
         // filters' memory for good.
-        let frame = frame.map(|x| if x.is_finite() { x } else { 0.0 });
+        let frame = frame.map(clean);
 
         let target = if self.bypassed { 0.0 } else { 1.0 };
         self.mix += (target - self.mix) * self.mix_glide;
@@ -116,10 +151,7 @@ mod tests {
     #[test]
     fn bypass_ends_up_passing_the_sound_untouched() {
         for mut slot in every_effect() {
-            let latency = match &slot.effect {
-                Effect::Limiter(limiter) => limiter.latency(),
-                _ => 0,
-            };
+            let latency = slot.effect.latency();
             slot.bypassed = true;
             let mut tune = Tune::new(FS);
             let input: Vec<_> = (0..20_000).map(|_| tune.next_frame()).collect();

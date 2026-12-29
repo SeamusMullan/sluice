@@ -5,12 +5,10 @@
 
 use iced::widget::canvas::{Frame, Path, Stroke};
 use iced::{Color, Point, Rectangle, alignment};
-use sluice_dsp::Equaliser;
+use sluice_dsp::Edit;
 use sluice_dsp::eq::{self, Band};
 
 use crate::flow::label;
-use crate::meter::SAMPLE_RATE;
-use crate::rack::Edit;
 use crate::theme;
 
 const GRAB_RADIUS: f32 = 20.0;
@@ -32,8 +30,8 @@ pub fn handle(band: &Band, area: Rectangle) -> Point {
     )
 }
 
-pub fn band_at(eq: &Equaliser, position: Point, area: Rectangle) -> Option<usize> {
-    eq.bands
+pub fn band_at(bands: &[Band], position: Point, area: Rectangle) -> Option<usize> {
+    bands
         .iter()
         .enumerate()
         .map(|(i, band)| (i, handle(band, area).distance(position)))
@@ -42,27 +40,27 @@ pub fn band_at(eq: &Equaliser, position: Point, area: Rectangle) -> Option<usize
         .map(|(i, _)| i)
 }
 
-pub fn drag(eq: &Equaliser, band: usize, position: Point, area: Rectangle) -> Option<Edit> {
+pub fn drag(bands: &[Band], band: usize, position: Point, area: Rectangle) -> Option<Edit> {
     let x = (position.x - area.x) / area.width.max(1.0);
     let moved = Band {
         freq: eq::x_to_freq(x.clamp(0.0, 1.0)),
         gain_db: y_to_gain(position.y, area),
-        ..*eq.bands.get(band)?
+        ..*bands.get(band)?
     };
-    Some(Edit::Band(band, moved))
+    Some(Edit::Band(band as u8, moved))
 }
 
-pub fn scroll(eq: &Equaliser, band: usize, steps: f32) -> Option<Edit> {
-    let band_now = *eq.bands.get(band)?;
+pub fn scroll(bands: &[Band], band: usize, steps: f32) -> Option<Edit> {
+    let band_now = *bands.get(band)?;
     let q = band_now.q * 1.12f32.powf(steps);
-    Some(Edit::Band(band, Band { q, ..band_now }))
+    Some(Edit::Band(band as u8, Band { q, ..band_now }))
 }
 
-pub fn reset(eq: &Equaliser, band: usize) -> Option<Edit> {
-    let band_now = *eq.bands.get(band)?;
+pub fn reset(bands: &[Band], band: usize) -> Option<Edit> {
+    let band_now = *bands.get(band)?;
     let gain_db = 0.0;
     Some(Edit::Band(
-        band,
+        band as u8,
         Band {
             gain_db,
             ..band_now
@@ -73,7 +71,8 @@ pub fn reset(eq: &Equaliser, band: usize) -> Option<Edit> {
 /// `detail` runs from 0, only the curve, to 1, everything needed for editing.
 pub fn draw(
     frame: &mut Frame,
-    eq: &Equaliser,
+    bands: &[Band],
+    sample_rate: f32,
     selected: usize,
     active: Option<usize>,
     area: Rectangle,
@@ -113,7 +112,7 @@ pub fn draw(
         let steps = (area.width / 3.0).max(2.0) as usize;
         for step in 0..=steps {
             let x = step as f32 / steps as f32;
-            let gain = eq::total_response_db(&eq.bands, eq::x_to_freq(x), SAMPLE_RATE);
+            let gain = eq::total_response_db(bands, eq::x_to_freq(x), sample_rate);
             let y = gain_to_y(gain, area).clamp(area.y, bottom);
             let point = Point::new(area.x + x * area.width, y);
             if step == 0 {
@@ -133,7 +132,7 @@ pub fn draw(
     }
 
     if detail > 0.01 {
-        for (i, band) in eq.bands.iter().enumerate() {
+        for (i, band) in bands.iter().enumerate() {
             let (active, selected) = (active == Some(i), selected == i);
             theme::handle(frame, handle(band, area), selected, active, detail);
         }
@@ -153,16 +152,16 @@ mod tests {
         height: 500.0,
     };
 
-    fn eq(freqs: &[f32]) -> Equaliser {
+    fn bands(freqs: &[f32]) -> Vec<Band> {
         let bands = freqs.iter().map(|f| Band::new(Shape::Peak, *f, 3.0, 1.0));
-        Equaliser::new(bands.collect(), SAMPLE_RATE)
+        bands.collect()
     }
 
     #[test]
     fn dropping_a_handle_where_it_is_changes_nothing() {
-        let eq = eq(&[1_000.0]);
-        let at = handle(&eq.bands[0], AREA);
-        let Some(Edit::Band(0, band)) = drag(&eq, 0, at, AREA) else {
+        let bands = bands(&[1_000.0]);
+        let at = handle(&bands[0], AREA);
+        let Some(Edit::Band(0, band)) = drag(&bands, 0, at, AREA) else {
             panic!("dragging edits the band");
         };
         assert!((band.freq - 1_000.0).abs() < 0.5);
@@ -171,16 +170,16 @@ mod tests {
 
     #[test]
     fn picks_the_nearest_handle_in_reach() {
-        let eq = eq(&[1_000.0, 1_050.0]);
-        let second = handle(&eq.bands[1], AREA);
-        assert_eq!(band_at(&eq, second, AREA), Some(1));
-        assert_eq!(band_at(&eq, Point::ORIGIN, AREA), None);
+        let bands = bands(&[1_000.0, 1_050.0]);
+        let second = handle(&bands[1], AREA);
+        assert_eq!(band_at(&bands, second, AREA), Some(1));
+        assert_eq!(band_at(&bands, Point::ORIGIN, AREA), None);
     }
 
     #[test]
     fn a_collapsed_area_is_harmless() {
-        let eq = eq(&[1_000.0]);
+        let bands = bands(&[1_000.0]);
         let flat = Rectangle::with_size(Size::ZERO);
-        assert!(drag(&eq, 0, Point::new(5.0, 5.0), flat).is_some());
+        assert!(drag(&bands, 0, Point::new(5.0, 5.0), flat).is_some());
     }
 }

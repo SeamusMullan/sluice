@@ -3,10 +3,10 @@
 use iced::widget::shader::{self, Viewport};
 use iced::{Rectangle, mouse, wgpu};
 
+use crate::meter;
 use crate::meter::{COLUMNS, Curve, db_to_unit};
-use crate::rack::{MAX_STAGES, Rack, Stage};
-use crate::{meter, rack};
-use sluice_dsp::Effect;
+use crate::rack::{Rack, Stage};
+use sluice_dsp::{Kind, MAX_STAGES, Settings};
 
 const SOURCE: &str = include_str!("water.wgsl");
 /// Floats ahead of the chambers in the shader's `Uniforms`.
@@ -61,12 +61,12 @@ impl Chamber {
     fn new(rack: &Rack, stage: &Stage) -> Self {
         let rect = rack.rect(stage);
         let kind = match stage.kind() {
-            rack::Kind::Equaliser => 0.0,
-            rack::Kind::Compressor => 1.0,
-            rack::Kind::Limiter => 2.0,
+            Kind::Equaliser => 0.0,
+            Kind::Compressor => 1.0,
+            Kind::Limiter => 2.0,
         };
-        let ceiling = match &stage.slot.effect {
-            Effect::Limiter(limiter) => db_to_unit(limiter.settings.ceiling_db),
+        let ceiling = match &stage.settings {
+            Settings::Limiter(limiter) => db_to_unit(limiter.ceiling_db),
             _ => 0.0,
         };
         let unit = |db: f32| db_to_unit(db).clamp(0.0, 1.0);
@@ -261,9 +261,9 @@ mod tests {
 
     #[test]
     fn a_full_chain_fits_the_uniforms() {
-        let mut rack = Rack::new();
+        let mut rack = Rack::default();
         while !rack.is_full() {
-            rack.add(0, rack::Kind::Limiter);
+            rack.add(0, Kind::Limiter);
         }
         let water = Water {
             rack: &rack,

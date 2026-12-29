@@ -6,13 +6,12 @@
 use iced::keyboard::{self, key};
 use iced::widget::canvas::{self, Frame, Geometry, Path, Stroke, Text};
 use iced::{Color, Event, Point, Rectangle, Renderer, Theme, Vector, alignment, mouse};
-use sluice_dsp::Effect;
+use sluice_dsp::{Edit, Settings, StageId, compressor};
 
 use crate::Message;
 use crate::dynamics_editor::{self as dynamics, CompressorView};
-use crate::rack::{Edit, MARGIN, Rack, Stage, StageId};
+use crate::rack::{MARGIN, Rack, Stage};
 use crate::{eq_editor, theme};
-use sluice_dsp::compressor;
 
 /// Narrower than this, an effect shows only its name, on its side.
 const SLIVER: f32 = 120.0;
@@ -130,16 +129,16 @@ impl Flow<'_> {
 
     fn drag(&self, id: StageId, handle: Handle, at: Point) -> Option<Message> {
         let (stage, area) = self.stage(id)?;
-        let edit = match (&stage.slot.effect, handle) {
-            (Effect::Equaliser(eq), Handle::Band(band)) => eq_editor::drag(eq, band, at, area)?,
-            (Effect::Compressor(c), Handle::Threshold) => {
-                Edit::Compressor(dynamics::drag_threshold(&c.settings, at, area))
+        let edit = match (&stage.settings, handle) {
+            (Settings::Equaliser(eq), Handle::Band(band)) => eq_editor::drag(eq, band, at, area)?,
+            (Settings::Compressor(c), Handle::Threshold) => {
+                Edit::Compressor(dynamics::drag_threshold(c, at, area))
             }
-            (Effect::Compressor(c), Handle::Ratio) => {
-                Edit::Compressor(dynamics::drag_ratio(&c.settings, at, area))
+            (Settings::Compressor(c), Handle::Ratio) => {
+                Edit::Compressor(dynamics::drag_ratio(c, at, area))
             }
-            (Effect::Limiter(l), Handle::Ceiling) => {
-                Edit::Limiter(dynamics::drag_ceiling(&l.settings, at, area))
+            (Settings::Limiter(l), Handle::Ceiling) => {
+                Edit::Limiter(dynamics::drag_ceiling(l, at, area))
             }
             _ => return None,
         };
@@ -153,13 +152,13 @@ impl Flow<'_> {
         if self.rack.focused != Some(id) {
             return None;
         }
-        let edit = match (&self.stage(id)?.0.slot.effect, target) {
-            (Effect::Equaliser(eq), Target::Handle(_, Handle::Band(band))) => {
+        let edit = match (&self.stage(id)?.0.settings, target) {
+            (Settings::Equaliser(eq), Target::Handle(_, Handle::Band(band))) => {
                 eq_editor::scroll(eq, band, steps)?
             }
-            (Effect::Compressor(c), _) => Edit::Compressor(compressor::Settings {
-                knee_db: c.settings.knee_db + steps * 1.5,
-                ..c.settings
+            (Settings::Compressor(c), _) => Edit::Compressor(compressor::Settings {
+                knee_db: c.knee_db + steps * 1.5,
+                ..*c
             }),
             _ => return None,
         };
@@ -197,24 +196,32 @@ impl Flow<'_> {
 
         let detail = stage.focus;
         let is = |handle| grip == Some((stage.id, handle));
-        match &stage.slot.effect {
-            Effect::Equaliser(eq) => {
+        match &stage.settings {
+            Settings::Equaliser(eq) => {
                 let active = match grip {
                     Some((id, Handle::Band(band))) if id == stage.id => Some(band),
                     _ => None,
                 };
-                eq_editor::draw(frame, eq, stage.selected, active, area, detail);
+                eq_editor::draw(
+                    frame,
+                    eq,
+                    self.rack.sample_rate,
+                    stage.selected,
+                    active,
+                    area,
+                    detail,
+                );
             }
-            Effect::Compressor(effect) => CompressorView {
-                settings: &effect.settings,
+            Settings::Compressor(effect) => CompressorView {
+                settings: effect,
                 input_db: stage.meter.input_db,
                 on_threshold: is(Handle::Threshold),
                 on_ratio: is(Handle::Ratio),
             }
             .draw(frame, area, detail),
-            Effect::Limiter(effect) => {
+            Settings::Limiter(effect) => {
                 let active = is(Handle::Ceiling);
-                dynamics::draw_limiter(frame, &effect.settings, active, area, detail);
+                dynamics::draw_limiter(frame, effect, active, area, detail);
             }
         }
 
@@ -222,9 +229,9 @@ impl Flow<'_> {
         let title = Point::new(area.x + 42.0, area.y + 26.0);
         frame.fill_text(label(name, title, 16.0, text, left));
         let below = title + Vector::new(0.0, 21.0);
-        if stage.slot.bypassed {
+        if stage.idle {
             frame.fill_text(label("Bypassed", below, 12.0, theme::MUTED, left));
-        } else if !matches!(stage.slot.effect, Effect::Equaliser(_)) {
+        } else if !matches!(stage.settings, Settings::Equaliser(_)) {
             let reduction = match stage.meter.reduction_db {
                 ..0.05 => "0.0 dB".into(),
                 amount => format!("-{amount:.1} dB"),
@@ -299,17 +306,17 @@ fn uncovered(area: Rectangle, cover: Rectangle) -> impl Iterator<Item = Rectangl
 type Grip = Option<(StageId, Handle)>;
 
 fn handle_at(stage: &Stage, at: Point, area: Rectangle) -> Option<Handle> {
-    match &stage.slot.effect {
-        Effect::Equaliser(eq) => eq_editor::band_at(eq, at, area).map(Handle::Band),
-        Effect::Compressor(c) => {
-            if dynamics::on_ratio(&c.settings, at, area) {
+    match &stage.settings {
+        Settings::Equaliser(eq) => eq_editor::band_at(eq, at, area).map(Handle::Band),
+        Settings::Compressor(c) => {
+            if dynamics::on_ratio(c, at, area) {
                 Some(Handle::Ratio)
             } else {
-                dynamics::on_level(c.settings.threshold_db, at, area).then_some(Handle::Threshold)
+                dynamics::on_level(c.threshold_db, at, area).then_some(Handle::Threshold)
             }
         }
-        Effect::Limiter(l) => {
-            dynamics::on_level(l.settings.ceiling_db, at, area).then_some(Handle::Ceiling)
+        Settings::Limiter(l) => {
+            dynamics::on_level(l.ceiling_db, at, area).then_some(Handle::Ceiling)
         }
     }
 }
@@ -351,7 +358,7 @@ impl canvas::Program<Message> for Flow<'_> {
                     Target::Handle(id, handle) => {
                         state.press = Some(Press::Handle(id, handle));
                         match handle {
-                            Handle::Band(band) => act(Message::Edit(id, Edit::SelectBand(band))),
+                            Handle::Band(band) => act(Message::BandSelected(id, band)),
                             _ => Some(canvas::Action::request_redraw().and_capture()),
                         }
                     }
@@ -368,8 +375,8 @@ impl canvas::Program<Message> for Flow<'_> {
                 }
             }
             mouse::Event::ButtonPressed(mouse::Button::Right) => match pointed()? {
-                Target::Handle(id, Handle::Band(band)) => match &self.stage(id)?.0.slot.effect {
-                    Effect::Equaliser(eq) => act(Message::Edit(id, eq_editor::reset(eq, band)?)),
+                Target::Handle(id, Handle::Band(band)) => match &self.stage(id)?.0.settings {
+                    Settings::Equaliser(eq) => act(Message::Edit(id, eq_editor::reset(eq, band)?)),
                     _ => None,
                 },
                 _ => None,
@@ -508,7 +515,7 @@ mod tests {
     };
 
     fn rack() -> Rack {
-        let mut rack = Rack::new();
+        let mut rack = crate::demo::rack();
         rack.resize(BOUNDS.size());
         rack
     }
@@ -560,12 +567,12 @@ mod tests {
         let id = rack.stages[1].id;
         let line = |rack: &Rack| {
             let area = rack.rect(&rack.stages[1]);
-            let Effect::Compressor(c) = &rack.stages[1].slot.effect else {
+            let Settings::Compressor(c) = &rack.stages[1].settings else {
                 panic!("second stage is a compressor");
             };
             Point::new(
                 area.center_x() + 60.0,
-                dynamics::db_to_y(c.settings.threshold_db, area),
+                dynamics::db_to_y(c.threshold_db, area),
             )
         };
         assert_eq!(
@@ -581,14 +588,10 @@ mod tests {
             panic!("dragging the threshold should edit");
         };
         rack.edit(id, edit);
-        let Effect::Compressor(c) = &rack.stages[1].slot.effect else {
+        let Settings::Compressor(c) = &rack.stages[1].settings else {
             unreachable!();
         };
-        assert_eq!(
-            c.settings.threshold_db,
-            *compressor::THRESHOLD_DB.start(),
-            "clamped"
-        );
+        assert_eq!(c.threshold_db, *compressor::THRESHOLD_DB.start(), "clamped");
         send(&rack, &mut state, RELEASE, outside);
         assert!(send(&rack, &mut state, moved(outside), outside).is_none());
     }

@@ -1,33 +1,44 @@
-//! Sluice UI prototype. It runs real effects on a small generated tune; no
-//! audio from this computer is read or changed yet, and nothing is played.
+//! Sluice's interface. The sound itself runs in the engine, a process of its
+//! own that carries on when this one ends. Where there is no engine yet, the
+//! interface shows its effects on a small generated tune instead.
+#![cfg_attr(not(unix), allow(dead_code, reason = "there is no engine to talk to"))]
 
+mod demo;
 mod dynamics_editor;
 mod eq_editor;
 mod flow;
+mod link;
 mod meter;
+mod playout;
 mod rack;
 mod theme;
 mod water;
 
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 use std::time::Instant;
 
 use iced::widget::{
-    button, canvas, column, container, pin, row, shader, slider, space, stack, text, toggler,
+    button, canvas, center, column, container, opaque, pick_list, pin, row, shader, slider, space,
+    stack, text, toggler,
 };
 use iced::{Center, Element, Fill, Size, Subscription, Task, window};
 use sluice_dsp::eq::{self, Band};
-use sluice_dsp::{Effect, compressor, limiter};
+use sluice_dsp::{Edit, Kind, SILENCE_DB, Settings, StageId, compressor, limiter};
+use sluice_protocol::{Command, Health, State};
 
+use demo::Demo;
 use flow::Flow;
-use rack::{Edit, Kind, Rack, Stage, StageId};
+use link::{Link, Start, Status};
+use rack::{Rack, Stage};
 use water::Water;
 
 /// How long `--screenshot` runs before capturing.
 const SCREENSHOT_AFTER: f32 = 4.0;
 const FRAME_HISTORY: usize = 240;
 const MENU_WIDTH: f32 = 150.0;
+const ENGINE_MENU_WIDTH: f32 = 250.0;
 
 #[derive(Debug, Clone)]
 pub enum Message {
@@ -48,7 +59,72 @@ pub enum Message {
     MenuClosed,
     Added(usize, Kind),
     Edit(StageId, Edit),
+    BandSelected(StageId, usize),
+    EngineMenuToggled,
+    EngineStarted,
+    EngineStopped,
+    OutputPicked(Choice),
+    RouteAllToggled(bool),
     Captured(window::Screenshot),
+}
+
+/// Where the sound runs that is on screen.
+enum Source {
+    Demo(Box<Demo>),
+    Engine(Box<Link>),
+}
+
+/// An entry in the list of output devices.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Choice {
+    /// Whatever the system uses, and what that is now, if known.
+    System(Option<String>),
+    Device {
+        name: String,
+        description: String,
+    },
+    /// Chosen, but not there at the moment.
+    Missing(String),
+}
+
+impl std::fmt::Display for Choice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::System(None) => write!(f, "System output"),
+            Self::System(Some(now)) => write!(f, "System output ({now})"),
+            Self::Device { description, .. } => write!(f, "{description}"),
+            Self::Missing(name) => write!(f, "Not connected: {name}"),
+        }
+    }
+}
+
+/// The devices to choose from, and the one that is chosen.
+fn choices(state: &State) -> (Vec<Choice>, Choice) {
+    let playing_on = state.playing_on.as_ref();
+    let now = state
+        .outputs
+        .iter()
+        .find(|output| state.output.is_none() && Some(&output.name) == playing_on)
+        .map(|output| output.description.clone());
+    let mut all = vec![Choice::System(now)];
+    all.extend(state.outputs.iter().map(|output| Choice::Device {
+        name: output.name.clone(),
+        description: output.description.clone(),
+    }));
+    let Some(chosen) = &state.output else {
+        let first = all[0].clone();
+        return (all, first);
+    };
+    let there = all
+        .iter()
+        .find(|choice| matches!(choice, Choice::Device { name, .. } if name == chosen))
+        .cloned();
+    let chosen = there.unwrap_or_else(|| {
+        let missing = Choice::Missing(chosen.clone());
+        all.push(missing.clone());
+        missing
+    });
+    (all, chosen)
 }
 
 struct App {
@@ -58,8 +134,11 @@ struct App {
     intervals: Vec<f32>,
     time: f32,
     rack: Rack,
+    source: Source,
     menu: Option<usize>,
+    engine_menu: bool,
     screenshot: Option<PathBuf>,
+    scene: Scene,
     capture: Capture,
 }
 
@@ -73,11 +152,17 @@ enum Capture {
 
 impl App {
     fn new(options: Options) -> Self {
-        let mut rack = Rack::new();
-        match options.scene {
-            Scene::Overview => {}
-            Scene::Open(index) => rack.focused = rack.stages.get(index).map(|s| s.id),
-            Scene::Shut => rack.open = false,
+        let mut rack = Rack::default();
+        let source = if options.demo {
+            Source::Demo(Box::new(Demo::new(&mut rack)))
+        } else if options.screenshot.is_some() {
+            // Taking a picture should not change how this computer sounds.
+            Source::Engine(Box::new(Link::open(Start::Wait)))
+        } else {
+            Source::Engine(Box::new(Link::open(Start::Now)))
+        };
+        if options.scene == Scene::Shut && options.demo {
+            rack.set_open(false);
         }
         Self {
             started: None,
@@ -85,21 +170,36 @@ impl App {
             intervals: Vec::with_capacity(FRAME_HISTORY),
             time: 0.0,
             rack,
+            source,
             menu: None,
+            engine_menu: false,
             screenshot: options.screenshot,
+            scene: options.scene,
             capture: Capture::Waiting,
         }
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
+        let task = self.handle(message);
+        for command in self.rack.outbox.drain(..) {
+            match &mut self.source {
+                Source::Demo(demo) => demo.command(&command),
+                Source::Engine(link) => link.send(command),
+            }
+        }
+        task
+    }
+
+    fn handle(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Frame(now) => return self.advance(now),
             Message::Resized(area) => self.rack.resize(area),
-            Message::GateToggled => self.rack.open = !self.rack.open,
-            Message::BypassAllToggled(on) => self.rack.bypass_all = on,
+            Message::GateToggled => self.rack.set_open(!self.rack.open),
+            Message::BypassAllToggled(on) => self.rack.set_bypass_all(on),
             Message::Opened(id) => self.rack.focused = Some(id),
             Message::Back => {
-                if self.menu.take().is_none() {
+                let menus = (self.menu.take(), std::mem::take(&mut self.engine_menu));
+                if menus == (None, false) {
                     self.rack.focused = None;
                 }
             }
@@ -119,13 +219,39 @@ impl App {
             }
             Message::MenuOpened(index) => {
                 self.menu = (self.menu != Some(index)).then_some(index);
+                self.engine_menu = false;
             }
-            Message::MenuClosed => self.menu = None,
+            Message::MenuClosed => {
+                self.menu = None;
+                self.engine_menu = false;
+            }
             Message::Added(index, kind) => {
                 self.menu = None;
                 self.rack.add(index, kind);
             }
             Message::Edit(id, edit) => self.rack.edit(id, edit),
+            Message::BandSelected(id, band) => self.rack.select_band(id, band),
+            Message::EngineMenuToggled => {
+                self.engine_menu = !self.engine_menu;
+                self.menu = None;
+            }
+            Message::EngineStarted => {
+                if let Source::Engine(link) = &mut self.source {
+                    link.start();
+                }
+            }
+            Message::EngineStopped => {
+                self.engine_menu = false;
+                self.rack.outbox.push(Command::Stop);
+            }
+            Message::OutputPicked(choice) => {
+                let name = match choice {
+                    Choice::System(_) => None,
+                    Choice::Device { name, .. } | Choice::Missing(name) => Some(name),
+                };
+                self.rack.outbox.push(Command::Output(name));
+            }
+            Message::RouteAllToggled(on) => self.rack.outbox.push(Command::RouteAll(on)),
             Message::Captured(shot) => {
                 if let Some(path) = &self.screenshot {
                     match save_png(path, &shot) {
@@ -168,6 +294,23 @@ impl App {
         // Cap the step so a stall does not make the animation jump.
         let dt = interval.min(0.1);
         self.time += dt;
+        match &mut self.source {
+            Source::Demo(demo) => demo.advance(dt, &mut self.rack),
+            Source::Engine(link) => link.advance(dt, &mut self.rack),
+        }
+        if self
+            .status()
+            .is_some_and(|status| *status != Status::Connected)
+        {
+            self.menu = None;
+            self.engine_menu = false;
+        }
+        if let Scene::Open(index) = self.scene
+            && let Some(stage) = self.rack.stages.get(index)
+        {
+            self.rack.focused = Some(stage.id);
+            self.scene = Scene::Overview;
+        }
         self.rack.advance(dt);
 
         if self.screenshot.is_some() && now.duration_since(started).as_secs_f32() > SCREENSHOT_AFTER
@@ -175,6 +318,22 @@ impl App {
             self.capture = Capture::Settling;
         }
         Task::none()
+    }
+
+    /// How the engine is doing, unless this is the demo.
+    fn status(&self) -> Option<&Status> {
+        match &self.source {
+            Source::Demo(_) => None,
+            Source::Engine(link) => Some(&link.status),
+        }
+    }
+
+    /// What the engine says, while there is one.
+    fn state(&self) -> Option<&State> {
+        match &self.source {
+            Source::Engine(link) if link.status == Status::Connected => link.state.as_ref(),
+            _ => None,
+        }
     }
 
     fn fps(&self) -> f32 {
@@ -208,12 +367,6 @@ impl App {
     }
 
     fn top_bar(&self) -> Element<'_, Message> {
-        let quiet = |name: &'static str, message| {
-            button(text(name).size(14))
-                .on_press(message)
-                .padding([8, 12])
-                .style(theme::plain)
-        };
         let level = |name, db: f32| {
             let value = if db < -99.0 {
                 "silent".into()
@@ -221,10 +374,9 @@ impl App {
                 format!("{db:.1} dB")
             };
             row![
-                text(name).size(12).color(theme::MUTED),
-                text(value).size(14).width(62),
+                text(name).size(12).color(theme::MUTED).width(24),
+                text(value).size(13).width(56),
             ]
-            .spacing(7)
             .align_y(Center)
         };
         let gate = if self.rack.open {
@@ -232,29 +384,35 @@ impl App {
         } else {
             "Gate shut"
         };
+        // Without an engine there is nothing for the switches to switch.
+        let live = self.state().is_some() || matches!(self.source, Source::Demo(_));
+
+        let engine = match (&self.source, self.state()) {
+            (Source::Demo(_), _) => row![
+                text("Demo: a test tune, not your audio")
+                    .size(14)
+                    .color(theme::AMBER)
+            ],
+            (_, Some(state)) => row![engine_button(state), output_picker(state), route_all(state)],
+            (_, None) => row![],
+        };
 
         container(
             row![
                 text("sluice").size(26).color(theme::FOAM),
-                text("Test tune, not your audio")
-                    .size(12)
-                    .color(theme::MUTED),
-                self.rack
-                    .focused
-                    .map(|_| quiet("\u{2190} All effects", Message::Back)),
+                engine.spacing(14).align_y(Center),
                 space().width(Fill),
-                self.rack
-                    .can_undo_remove()
-                    .then(|| quiet("Undo remove", Message::RemoveUndone)),
-                level("In", self.rack.input_db),
-                level("Out", self.rack.output_db),
+                column![
+                    level("In", self.rack.input_db),
+                    level("Out", self.rack.output_db),
+                ],
                 toggler(self.rack.bypass_all)
                     .label("Bypass all")
                     .text_size(14)
                     .size(18)
-                    .on_toggle(Message::BypassAllToggled),
+                    .on_toggle_maybe(live.then_some(Message::BypassAllToggled)),
                 button(text(gate).size(14).width(74).center())
-                    .on_press(Message::GateToggled)
+                    .on_press_maybe(live.then_some(Message::GateToggled))
                     .padding([9, 14])
                     .style(theme::gate(self.rack.open)),
             ]
@@ -265,6 +423,92 @@ impl App {
         .width(Fill)
         .style(theme::panel)
         .into()
+    }
+
+    /// What the engine is doing, in numbers, and a way to stop it.
+    fn engine_details(&self) -> Option<Element<'_, Message>> {
+        let state = self.state().filter(|_| self.engine_menu)?;
+        let rate = state.sample_rate as f32;
+        let latency = state.latency as f32 / rate.max(1.0) * 1_000.0;
+        let fact = |name, value: String| {
+            row![
+                text(name).size(13).color(theme::MUTED).width(Fill),
+                text(value).size(13),
+            ]
+        };
+        let menu = column![
+            column![
+                fact("Sample rate", format!("{:.1} kHz", rate / 1_000.0)),
+                fact("Delay from effects", format!("{latency:.1} ms")),
+                text("Closing this window does not stop the sound.")
+                    .size(12)
+                    .color(theme::MUTED),
+            ]
+            .spacing(8)
+            .padding([8, 12]),
+            quiet("Stop engine", Message::EngineStopped).width(Fill),
+        ];
+        let menu = container(menu)
+            .padding(5)
+            .width(ENGINE_MENU_WIDTH)
+            .style(theme::menu);
+        Some(pin(opaque(menu)).x(96.0).y(8.0).into())
+    }
+
+    /// Covers the river when there is no sound to show.
+    fn notice(&self) -> Option<Element<'_, Message>> {
+        let (title, words, action) = match self.status()? {
+            Status::Connected => match &self.state()?.health {
+                Health::Ready => return None,
+                Health::Starting => (
+                    "Connecting to the sound system\u{2026}",
+                    String::new(),
+                    None,
+                ),
+                Health::Unavailable(reason) => (
+                    "No sound system",
+                    format!("{reason}. Sluice keeps trying."),
+                    None,
+                ),
+            },
+            Status::Starting => ("Starting the engine\u{2026}", String::new(), None),
+            Status::Off => (
+                "The engine is off",
+                "Your sound plays without Sluice.".into(),
+                Some("Start engine"),
+            ),
+            Status::Lost => (
+                "The engine stopped unexpectedly",
+                "Your sound should be back on its usual device. A media player may have paused."
+                    .into(),
+                Some("Restart engine"),
+            ),
+            Status::Failed(reason) => (
+                "The engine could not start",
+                reason.clone(),
+                Some("Try again"),
+            ),
+            Status::WrongVersion => (
+                "The engine is from another version of Sluice",
+                "Restarting it interrupts the sound for a moment.".into(),
+                Some("Restart engine"),
+            ),
+        };
+        let words = (!words.is_empty()).then(|| text(words).size(14).color(theme::MUTED).center());
+        let action = action.map(|name| {
+            button(text(name).size(14))
+                .on_press(Message::EngineStarted)
+                .padding([9, 16])
+                .style(theme::gate(true))
+        });
+        let card = column![text(title).size(20), words, action]
+            .spacing(14)
+            .align_x(Center);
+        let card = container(card)
+            .padding([24, 32])
+            .max_width(460)
+            .style(theme::menu);
+        Some(opaque(center(card).style(theme::veil)))
     }
 
     fn river(&self) -> Element<'_, Message> {
@@ -297,15 +541,30 @@ impl App {
             canvas(Flow { rack: &self.rack }).width(Fill).height(Fill),
         ]
         .push(menu)
+        .push(self.engine_details())
+        .push(self.notice())
         .into()
     }
 
     /// Exact values for the open effect.
     fn strip(&self) -> Element<'_, Message> {
-        let content = match self.rack.focused() {
-            Some(stage) => controls(stage),
-            None if self.rack.stages.is_empty() => hint("Press + to add an effect"),
-            None => hint("Click an effect to open it. Drag to reorder. Press + to add one."),
+        let content: Element<'_, Message> = match self.rack.focused() {
+            Some(stage) => row![
+                quiet("\u{2190} All effects", Message::Back),
+                controls(stage)
+            ]
+            .spacing(18)
+            .align_y(Center)
+            .into(),
+            None => row![
+                hint(self.advice()),
+                space().width(Fill),
+                self.rack
+                    .can_undo_remove()
+                    .then(|| quiet("Undo remove", Message::RemoveUndone)),
+            ]
+            .align_y(Center)
+            .into(),
         };
         container(content)
             .padding([0, 22])
@@ -317,19 +576,81 @@ impl App {
     }
 }
 
+impl App {
+    fn advice(&self) -> &'static str {
+        let unused = |state: &State| !state.route_all && state.health == Health::Ready;
+        if self.state().is_none() && self.status().is_some() {
+            ""
+        } else if self.state().is_some_and(unused) && self.rack.input_db <= SILENCE_DB + 1.0 {
+            "Nothing is playing through Sluice. Turn on \u{201c}All system sound\u{201d}, \
+             or choose Sluice as the output of one app."
+        } else if self.rack.stages.is_empty() {
+            "Press + to add an effect"
+        } else {
+            "Click an effect to open it. Drag to reorder. Press + to add one."
+        }
+    }
+}
+
+fn quiet(name: &str, message: Message) -> button::Button<'_, Message> {
+    button(text(name).size(14))
+        .on_press(message)
+        .padding([8, 12])
+        .style(theme::plain)
+}
+
+fn engine_button(state: &State) -> Element<'_, Message> {
+    let color = match state.health {
+        Health::Ready => theme::AQUA,
+        _ => theme::AMBER,
+    };
+    button(
+        row![
+            text("\u{25cf}").size(11).color(color),
+            text("Engine").size(14)
+        ]
+        .spacing(6)
+        .align_y(Center),
+    )
+    .on_press(Message::EngineMenuToggled)
+    .padding([8, 10])
+    .style(theme::plain)
+    .into()
+}
+
+fn output_picker(state: &State) -> Element<'_, Message> {
+    let (all, chosen) = choices(state);
+    pick_list(all, Some(chosen), Message::OutputPicked)
+        .text_size(14)
+        .padding([8, 12])
+        .width(210)
+        .style(theme::pick)
+        .menu_style(theme::pick_menu)
+        .into()
+}
+
+fn route_all(state: &State) -> Element<'_, Message> {
+    toggler(state.route_all)
+        .label("All system sound")
+        .text_size(14)
+        .size(18)
+        .on_toggle(Message::RouteAllToggled)
+        .into()
+}
+
 fn hint(words: &str) -> Element<'_, Message> {
     text(words).size(14).color(theme::MUTED).into()
 }
 
 fn controls(stage: &Stage) -> Element<'_, Message> {
     let id = stage.id;
-    let items = match &stage.slot.effect {
-        Effect::Equaliser(eq) => {
+    let items = match &stage.settings {
+        Settings::Equaliser(bands) => {
             let index = stage.selected;
-            let Some(&band) = eq.bands.get(index) else {
+            let Some(&band) = bands.get(index) else {
                 return hint("This equaliser has no bands");
             };
-            let edit = move |band| Message::Edit(id, Edit::Band(index, band));
+            let edit = move |band| Message::Edit(id, Edit::Band(index as u8, band));
             vec![
                 fact("Band", band.shape.to_string()),
                 control(
@@ -361,8 +682,8 @@ fn controls(stage: &Stage) -> Element<'_, Message> {
                 ),
             ]
         }
-        Effect::Compressor(effect) => {
-            let now = effect.settings;
+        Settings::Compressor(now) => {
+            let now = *now;
             let edit = move |settings| Message::Edit(id, Edit::Compressor(settings));
             vec![
                 control(
@@ -414,8 +735,8 @@ fn controls(stage: &Stage) -> Element<'_, Message> {
                 ),
             ]
         }
-        Effect::Limiter(effect) => {
-            let now = effect.settings;
+        Settings::Limiter(now) => {
+            let now = *now;
             let edit = move |settings| Message::Edit(id, Edit::Limiter(settings));
             vec![
                 control(
@@ -527,42 +848,63 @@ enum Scene {
 
 #[derive(Debug, Clone, PartialEq, Default)]
 struct Options {
+    /// Show the demo tune although there is an engine.
+    demo: bool,
     screenshot: Option<PathBuf>,
     scene: Scene,
 }
 
-const USAGE: &str =
-    "usage: sluice [--screenshot <file.png> [overview|equaliser|compressor|limiter|shut]]";
+const USAGE: &str = "usage: sluice [--demo] [--screenshot <file.png> [<scene>]]
+       sluice engine [--detach]
 
-/// `--screenshot <file.png>` runs briefly, saves the window, prints frame times and exits.
-fn options(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
+  --demo        show the effects on a test tune; touches no sound
+  --screenshot  run briefly, save the window, print frame times and exit;
+                shows an engine that runs already, but does not start one
+  engine        process sound without a window, until told to stop
+
+Scenes: overview, equaliser, compressor, limiter, and with --demo also shut.";
+
+fn options(args: impl Iterator<Item = String>) -> Result<Options, String> {
+    let mut args = args.peekable();
+    let mut options = Options {
+        demo: args.next_if(|arg| arg == "--demo").is_some() || !sluice_engine::SUPPORTED,
+        ..Options::default()
+    };
     match args.next().as_deref() {
-        None => return Ok(Options::default()),
+        None => return Ok(options),
         Some("--screenshot") => {}
         Some(other) => return Err(format!("unknown argument: {other}")),
     }
     let screenshot = args.next().ok_or("--screenshot needs a file name")?;
-    let scene = match args.next().as_deref() {
+    options.screenshot = Some(screenshot.into());
+    options.scene = match args.next().as_deref() {
         None | Some("overview") => Scene::Overview,
         Some("equaliser") => Scene::Open(0),
         Some("compressor") => Scene::Open(1),
         Some("limiter") => Scene::Open(2),
-        Some("shut") => Scene::Shut,
+        Some("shut") if options.demo => Scene::Shut,
         Some(other) => return Err(format!("unknown scene: {other}")),
     };
-    Ok(Options {
-        screenshot: Some(screenshot.into()),
-        scene,
-    })
+    match args.next() {
+        None => Ok(options),
+        Some(other) => Err(format!("unknown argument: {other}")),
+    }
 }
 
-fn main() -> iced::Result {
-    let options = options(std::env::args().skip(1)).unwrap_or_else(|error| {
-        eprintln!("{error}\n{USAGE}");
-        std::process::exit(2);
-    });
+fn main() -> ExitCode {
+    let mut args = std::env::args().skip(1).peekable();
+    if args.next_if(|arg| arg == "engine").is_some() {
+        return sluice_engine::main(args);
+    }
+    let options = match options(args) {
+        Ok(options) => options,
+        Err(error) => {
+            eprintln!("{error}\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
 
-    iced::application(move || App::new(options.clone()), App::update, App::view)
+    let result = iced::application(move || App::new(options.clone()), App::update, App::view)
         .title("Sluice")
         .theme(|_: &App| theme::sluice())
         .subscription(|_| -> Subscription<Message> { window::frames().map(Message::Frame) })
@@ -572,12 +914,26 @@ fn main() -> iced::Result {
             min_size: Some(Size::new(960.0, 520.0)),
             ..window::Settings::default()
         })
-        .run()
+        .run();
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{error}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn demo() -> Options {
+        Options {
+            demo: true,
+            ..Options::default()
+        }
+    }
 
     #[test]
     fn arguments() {
@@ -586,26 +942,65 @@ mod tests {
             Ok(Options {
                 screenshot: Some("a.png".into()),
                 scene,
+                ..demo()
             })
         };
-        assert_eq!(parse(&[]), Ok(Options::default()));
-        assert_eq!(parse(&["--screenshot", "a.png"]), shot(Scene::Overview));
+        assert_eq!(parse(&["--demo"]), Ok(demo()));
+        assert_eq!(parse(&[]).unwrap().demo, !sluice_engine::SUPPORTED);
         assert_eq!(
-            parse(&["--screenshot", "a.png", "limiter"]),
+            parse(&["--demo", "--screenshot", "a.png"]),
+            shot(Scene::Overview)
+        );
+        assert_eq!(
+            parse(&["--demo", "--screenshot", "a.png", "limiter"]),
             shot(Scene::Open(2))
         );
         for wrong in [
             &["--screenshot"][..],
             &["--nope"],
             &["--screenshot", "a.png", "x"],
+            &["--screenshot", "a.png", "limiter", "x"],
         ] {
             assert!(parse(wrong).is_err());
         }
     }
 
     #[test]
+    fn devices_to_choose_from() {
+        let output = |name: &str| sluice_protocol::Output {
+            name: name.into(),
+            description: name.to_uppercase(),
+        };
+        let mut state = State {
+            model: sluice_protocol::Model::neutral(),
+            output: None,
+            outputs: vec![output("a"), output("b")],
+            playing_on: Some("b".into()),
+            route_all: false,
+            health: Health::Ready,
+            sample_rate: 48_000,
+            latency: 0,
+        };
+        let names = |state: &State| {
+            let (all, chosen) = choices(state);
+            let all: Vec<_> = all.iter().map(ToString::to_string).collect();
+            (all.join(", "), chosen.to_string())
+        };
+        let follow = "System output (B)".to_string();
+        assert_eq!(names(&state), (format!("{follow}, A, B"), follow));
+        state.output = Some("a".into());
+        assert_eq!(names(&state), ("System output, A, B".into(), "A".into()));
+        state.output = Some("c".into());
+        let missing = "Not connected: c".to_string();
+        assert_eq!(
+            names(&state),
+            (format!("System output, A, B, {missing}"), missing)
+        );
+    }
+
+    #[test]
     fn escape_closes_the_menu_before_the_effect() {
-        let mut app = App::new(Options::default());
+        let mut app = App::new(demo());
         let id = app.rack.stages[0].id;
         for message in [Message::Opened(id), Message::MenuOpened(1), Message::Back] {
             let _ = app.update(message);

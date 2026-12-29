@@ -10,7 +10,9 @@
 use std::collections::VecDeque;
 use std::ops::RangeInclusive;
 
-use crate::{Frame, from_db, peak, smoothing, to_db};
+use serde::{Deserialize, Serialize};
+
+use crate::{Frame, approach, from_db, peak, smoothing, to_db, within};
 
 pub const DRIVE_DB: RangeInclusive<f32> = 0.0..=24.0;
 pub const CEILING_DB: RangeInclusive<f32> = -24.0..=0.0;
@@ -19,7 +21,7 @@ pub const RELEASE_MS: RangeInclusive<f32> = 10.0..=1_000.0;
 const LOOK_AHEAD_SECONDS: f32 = 0.002;
 const GLIDE_SECONDS: f32 = 0.02;
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Settings {
     pub drive_db: f32,
     pub ceiling_db: f32,
@@ -32,6 +34,17 @@ impl Default for Settings {
             drive_db: 0.0,
             ceiling_db: -1.0,
             release_ms: 90.0,
+        }
+    }
+}
+
+impl Settings {
+    /// The nearest settings that are in range.
+    pub fn clamped(self) -> Self {
+        Self {
+            drive_db: within(self.drive_db, DRIVE_DB),
+            ceiling_db: within(self.ceiling_db, CEILING_DB),
+            release_ms: within(self.release_ms, RELEASE_MS),
         }
     }
 }
@@ -61,6 +74,12 @@ impl Limiter {
         let window = ((LOOK_AHEAD_SECONDS * sample_rate) as usize).max(1);
         let drive = from_db(settings.drive_db);
         let ceiling = from_db(settings.ceiling_db);
+        // Each tick adds a value before it takes one away. Without the extra
+        // room, the first tick would allocate on the audio thread.
+        let mut gains = VecDeque::with_capacity(window + 1);
+        gains.resize(window, 1.0);
+        let mut delay = VecDeque::with_capacity(window + 1);
+        delay.resize(window - 1, ([0.0; 2], [0.0; 2]));
         let mut limiter = Self {
             settings,
             sample_rate,
@@ -69,12 +88,12 @@ impl Limiter {
             drive,
             ceiling,
             clock: 0,
-            lowest: VecDeque::with_capacity(window + 1),
+            lowest: VecDeque::with_capacity(window + 2),
             released: 1.0,
-            gains: VecDeque::from(vec![1.0; window]),
+            gains,
             sum: window as f64,
             gain: 1.0,
-            delay: VecDeque::from(vec![([0.0; 2], [0.0; 2]); window - 1]),
+            delay,
         };
         limiter.control();
         limiter
@@ -90,14 +109,39 @@ impl Limiter {
         (-to_db(self.gain)).max(0.0)
     }
 
+    /// Takes over the sound in flight and the gain, but not the settings.
+    pub(crate) fn resume(&mut self, old: &Self) {
+        if self.gains.len() != old.gains.len() {
+            return;
+        }
+        // The windows are the same size, so everything fits without allocating.
+        fn refill<T: Copy>(queue: &mut VecDeque<T>, old: &VecDeque<T>) {
+            queue.clear();
+            queue.extend(old.iter().copied());
+        }
+        refill(&mut self.lowest, &old.lowest);
+        refill(&mut self.gains, &old.gains);
+        refill(&mut self.delay, &old.delay);
+        self.drive = old.drive;
+        self.ceiling = old.ceiling;
+        self.clock = old.clock;
+        self.released = old.released;
+        self.sum = old.sum;
+        self.gain = old.gain;
+    }
+
     pub(crate) fn control(&mut self) {
         self.release = smoothing(self.settings.release_ms / 1_000.0, self.sample_rate);
     }
 
     /// Returns the input delayed to line up with the output, then the output.
     pub(crate) fn tick(&mut self, frame: Frame) -> (Frame, Frame) {
-        self.drive += (from_db(self.settings.drive_db) - self.drive) * self.glide;
-        self.ceiling += (from_db(self.settings.ceiling_db) - self.ceiling) * self.glide;
+        approach(&mut self.drive, from_db(self.settings.drive_db), self.glide);
+        approach(
+            &mut self.ceiling,
+            from_db(self.settings.ceiling_db),
+            self.glide,
+        );
 
         // Scale before looking for peaks. Moving a control then never looks
         // like a peak, and cannot let one through.

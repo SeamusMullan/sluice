@@ -1,11 +1,23 @@
 [workspace]
-members = ["crates/dsp"]
+members = ["crates/*"]
 
 [workspace.package]
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.90"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/SeamusMullan/sluice"
+
+[workspace.dependencies]
+assert_no_alloc = "1"
+postcard = { version = "1", default-features = false, features = ["use-std"] }
+rtrb = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sluice-dsp = { path = "crates/dsp" }
+sluice-engine = { path = "crates/engine" }
+sluice-pipewire = { path = "crates/pipewire" }
+sluice-platform = { path = "crates/platform" }
+sluice-protocol = { path = "crates/protocol" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -25,7 +37,9 @@ bytemuck = "1"
 iced = { version = "0.14", features = ["advanced", "canvas"] }
 png = "0.18"
 realfft = "3"
-sluice-dsp = { path = "crates/dsp" }
+sluice-dsp = { workspace = true }
+sluice-engine = { workspace = true }
+sluice-protocol = { workspace = true }
 
 [dev-dependencies]
 # Must track the naga that iced's wgpu uses, so tests validate what will run.
@@ -39,6 +53,12 @@ workspace = true
 opt-level = 2
 
 [profile.dev.package.sluice-dsp]
+opt-level = 2
+
+[profile.dev.package.sluice-platform]
+opt-level = 2
+
+[profile.dev.package.sluice-pipewire]
 opt-level = 2
 
 [profile.release]
