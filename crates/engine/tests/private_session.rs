@@ -571,10 +571,10 @@ fn programs_hear_how_long_sound_takes() {
     let (_engine, mut client) = session.engine_and_client();
     let latency = |session: &Session| {
         // What a program playing into Sluice sees: the way from its input on.
-        let id = session.node("sluice").unwrap().to_string();
+        let id = session.node("sluice").unwrap();
         let dump: serde_json::Value = serde_json::from_str(&session.run("pw-dump", &[])).unwrap();
         let ports = dump.as_array().unwrap().iter().filter(|object| {
-            object["info"]["props"]["node.id"].to_string() == id
+            object["info"]["props"]["node.id"] == id
                 && object["info"]["props"]["port.name"] == "playback_FL"
         });
         let mut latencies = ports.flat_map(|port| port["info"]["params"]["Latency"].as_array());
@@ -598,4 +598,51 @@ fn programs_hear_how_long_sound_takes() {
     let Settings::Limiter(_) = client.model().stages[0].settings else {
         panic!("the new stage comes first");
     };
+}
+
+/// Not a check, but a measurement. Run it alone, in a release build:
+///
+///     cargo test --release -p sluice-engine -- --ignored --nocapture a_minute
+#[test]
+#[ignore = "needs PipeWire and a minute"]
+fn a_minute_at_64_frames() {
+    let session = Session::start_alone();
+    session.force(64, 48_000);
+    let errors = |session: &Session| {
+        let top = session.run("pw-top", &["-b", "-n", "2"]);
+        let lines = top
+            .lines()
+            .rev()
+            .take_while(|line| !line.starts_with('S') || line.contains("---"));
+        let ours = |line: &&str| {
+            ["sluice", "sluice-output", "device-a", "test-player"]
+                .contains(&line.split_whitespace().last().unwrap_or_default())
+        };
+        lines.filter(ours).map(String::from).collect::<Vec<_>>()
+    };
+    for full in [false, true] {
+        let (engine, mut client) = session.engine_and_client();
+        if full {
+            for (index, kind) in (0..5u8).zip([Kind::Equaliser, Kind::Compressor].iter().cycle()) {
+                let id = client.model().free_id();
+                client.ask(Command::Insert(index, Stage::new(id, *kind)));
+            }
+        } else {
+            work_hard(&mut client);
+        }
+        client.ask(Command::Meters(true));
+        println!("{} effects", client.model().stages.len());
+        let player = session.play(tune(20.0, 48_000).repeat(4), 48_000, Some("sluice"));
+        wait_until("the sound starts", || player.position() > 9_600);
+        println!("before:\n{}", errors(&session).join("\n"));
+        for _ in 0..12 {
+            client.listen(5 * SECOND);
+            client.meters.clear();
+        }
+        println!("after:\n{}", errors(&session).join("\n"));
+        engine.signal("-TERM");
+        let (_, log) = engine.finish();
+        println!("{log}");
+        drop(player);
+    }
 }

@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
-use sluice_dsp::{Kind, StageId, Tap};
+use sluice_dsp::StageId;
 use sluice_platform::{Backend, Controls, Report, Reporter, Request, Target};
 use sluice_protocol::{Command, Event, Health, Meters, Model, Outcome, Output, State, wire};
 
@@ -470,9 +470,11 @@ impl Engine {
         }
         // Taps from before and after a change to the chain go separately.
         for taps in batch.chunk_by(|a, b| a.chain == b.chain) {
-            let Some(meters) = meters(taps, &self.model, &self.tags, self.sample_rate) else {
+            let known = self.tags.iter().find(|(tag, _)| *tag == taps[0].chain);
+            let Some((_, stages)) = known else {
                 continue;
             };
+            let meters = Meters::measured(taps, stages, &self.model, self.sample_rate);
             let Ok(message) = wire::encode_event(&Event::Meters(meters)) else {
                 continue;
             };
@@ -501,42 +503,4 @@ impl Engine {
             eprintln!("sluice engine: could not save the settings: {error}");
         }
     }
-}
-
-/// Packs taps from one chain for sending. Only equalisers show a spectrum, so
-/// the sound itself is only sent on both sides of those.
-fn meters(
-    taps: &[Tap],
-    model: &Model,
-    tags: &VecDeque<(u32, Vec<StageId>)>,
-    sample_rate: u32,
-) -> Option<Meters> {
-    let tag = taps.first()?.chain;
-    let (_, stages) = tags.iter().find(|(other, _)| *other == tag)?;
-    let mut heard = 0u16;
-    for (index, id) in stages.iter().enumerate() {
-        let stage = model.stages.iter().find(|stage| stage.id == *id);
-        if stage.is_some_and(|stage| stage.settings.kind() == Kind::Equaliser) {
-            heard |= 0b11 << index;
-        }
-    }
-    let count = stages.len();
-    let points = (0..=count).filter(|point| heard & (1 << point) != 0);
-    Some(Meters {
-        sample_rate,
-        stages: stages.clone(),
-        heard,
-        peaks: taps
-            .iter()
-            .flat_map(|t| t.peaks[..=count].iter().copied())
-            .collect(),
-        reductions: taps
-            .iter()
-            .flat_map(|t| t.reductions[..count].iter().copied())
-            .collect(),
-        sound: taps
-            .iter()
-            .flat_map(|tap| points.clone().flat_map(|point| tap.mono[point]))
-            .collect(),
-    })
 }

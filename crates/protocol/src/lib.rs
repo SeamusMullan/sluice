@@ -17,7 +17,7 @@ pub mod client;
 pub mod socket;
 
 use serde::{Deserialize, Serialize};
-use sluice_dsp::{Edit, MAX_STAGES, Stage, StageId, TAP_FRAMES};
+use sluice_dsp::{Edit, Kind, MAX_STAGES, Stage, StageId, TAP_FRAMES, Tap};
 
 pub use model::{Model, Outcome};
 
@@ -146,6 +146,38 @@ impl<'a> Block<'a> {
 }
 
 impl Meters {
+    /// Packs taps that were all measured on the effects in `stages`. Only
+    /// equalisers show a spectrum, so the sound itself is only included on both
+    /// sides of those.
+    pub fn measured(taps: &[Tap], stages: &[StageId], model: &Model, sample_rate: u32) -> Self {
+        let mut heard = 0u16;
+        for (index, id) in stages.iter().enumerate() {
+            let stage = model.index(*id).map(|at| &model.stages[at]);
+            if stage.is_some_and(|stage| stage.settings.kind() == Kind::Equaliser) {
+                heard |= 0b11 << index;
+            }
+        }
+        let count = stages.len();
+        let points = (0..=count).filter(|point| heard & (1 << point) != 0);
+        Self {
+            sample_rate,
+            stages: stages.to_vec(),
+            heard,
+            peaks: taps
+                .iter()
+                .flat_map(|tap| tap.peaks[..=count].iter().copied())
+                .collect(),
+            reductions: taps
+                .iter()
+                .flat_map(|tap| tap.reductions[..count].iter().copied())
+                .collect(),
+            sound: taps
+                .iter()
+                .flat_map(|tap| points.clone().flat_map(|point| tap.mono[point]))
+                .collect(),
+        }
+    }
+
     /// Whether the lengths agree, so that [`Meters::block`] is safe to use.
     fn is_sound(&self) -> bool {
         let points = self.stages.len() + 1;
