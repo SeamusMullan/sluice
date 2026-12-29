@@ -44,5 +44,24 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.task.name }}
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends libpipewire-0.3-dev libclang-dev pkg-config
       - run: ${{ matrix.task.run }}
         shell: bash
+
+  # Runs the engine with a real PipeWire that has nothing but pretend devices.
+  engine:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal
+      - uses: Swatinem/rust-cache@v2
+      - run: >
+          sudo apt-get update && sudo apt-get install --yes --no-install-recommends
+          libpipewire-0.3-dev libclang-dev pkg-config
+          pipewire pipewire-bin wireplumber dbus
+      - run: cargo test --locked -p sluice-engine --test private_session -- --ignored --skip a_minute
+        env:
+          # There is no real-time scheduling on these machines.
+          SLUICE_TEST_MAY_STUTTER: 1
