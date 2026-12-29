@@ -6,7 +6,9 @@
 
 use std::ops::RangeInclusive;
 
-use crate::{Frame, from_db, peak, smoothing, to_db};
+use serde::{Deserialize, Serialize};
+
+use crate::{Frame, approach, clean, from_db, peak, smoothing, to_db, within};
 
 pub const THRESHOLD_DB: RangeInclusive<f32> = -60.0..=0.0;
 pub const RATIO: RangeInclusive<f32> = 1.0..=20.0;
@@ -17,7 +19,7 @@ pub const MAKEUP_DB: RangeInclusive<f32> = 0.0..=24.0;
 
 const MAKEUP_GLIDE_SECONDS: f32 = 0.02;
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Settings {
     pub threshold_db: f32,
     pub ratio: f32,
@@ -41,6 +43,18 @@ impl Default for Settings {
 }
 
 impl Settings {
+    /// The nearest settings that are in range.
+    pub fn clamped(self) -> Self {
+        Self {
+            threshold_db: within(self.threshold_db, THRESHOLD_DB),
+            ratio: within(self.ratio, RATIO),
+            knee_db: within(self.knee_db, KNEE_DB),
+            attack_ms: within(self.attack_ms, ATTACK_MS),
+            release_ms: within(self.release_ms, RELEASE_MS),
+            makeup_db: within(self.makeup_db, MAKEUP_DB),
+        }
+    }
+
     /// How far a steady level is turned down, in dB. Never negative.
     pub fn reduction_db(&self, input_db: f32) -> f32 {
         let slope = 1.0 - 1.0 / self.ratio;
@@ -95,7 +109,17 @@ impl Compressor {
         self.reduction_db
     }
 
+    /// Takes over the detector's memory, but not the settings.
+    pub(crate) fn resume(&mut self, old: &Self) {
+        self.held_db = old.held_db;
+        self.reduction_db = old.reduction_db;
+        self.makeup_db = old.makeup_db;
+    }
+
     pub(crate) fn control(&mut self) {
+        self.held_db = clean(self.held_db);
+        self.reduction_db = clean(self.reduction_db);
+        self.makeup_db = clean(self.makeup_db);
         self.attack = smoothing(self.settings.attack_ms / 1_000.0, self.sample_rate);
         self.release = smoothing(self.settings.release_ms / 1_000.0, self.sample_rate);
     }
@@ -104,7 +128,11 @@ impl Compressor {
         let wanted = self.settings.reduction_db(to_db(peak(frame)));
         self.held_db = wanted.max(self.held_db + (wanted - self.held_db) * self.release);
         self.reduction_db += (self.held_db - self.reduction_db) * self.attack;
-        self.makeup_db += (self.settings.makeup_db - self.makeup_db) * self.makeup_glide;
+        approach(
+            &mut self.makeup_db,
+            self.settings.makeup_db,
+            self.makeup_glide,
+        );
         let gain = from_db(self.makeup_db - self.reduction_db);
         frame.map(|x| x * gain)
     }

@@ -8,5 +8,11 @@ repository.workspace = true
 description = "Sluice's built-in audio effects. No UI and no audio I/O."
 publish = false
 
+[dependencies]
+serde = { workspace = true }
+
+[dev-dependencies]
+assert_no_alloc = { workspace = true }
+
 [lints]
 workspace = true

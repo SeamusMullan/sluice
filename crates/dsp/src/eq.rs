@@ -5,7 +5,9 @@
 
 use std::f64::consts::TAU;
 
-use crate::{Frame, smoothing};
+use serde::{Deserialize, Serialize};
+
+use crate::{Frame, NOTHING, smoothing, within};
 
 pub const MIN_FREQ: f32 = 20.0;
 pub const MAX_FREQ: f32 = 20_000.0;
@@ -13,7 +15,7 @@ pub const MAX_GAIN_DB: f32 = 18.0;
 pub const MIN_Q: f32 = 0.2;
 pub const MAX_Q: f32 = 12.0;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Shape {
     LowShelf,
     Peak,
@@ -30,7 +32,7 @@ impl std::fmt::Display for Shape {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Band {
     pub shape: Shape,
     pub freq: f32,
@@ -49,15 +51,24 @@ impl Band {
     }
 
     pub fn set_freq(&mut self, freq: f32) {
-        self.freq = freq.clamp(MIN_FREQ, MAX_FREQ);
+        self.freq = within(freq, MIN_FREQ..=MAX_FREQ);
     }
 
     pub fn set_gain(&mut self, gain_db: f32) {
-        self.gain_db = gain_db.clamp(-MAX_GAIN_DB, MAX_GAIN_DB);
+        self.gain_db = within(gain_db, -MAX_GAIN_DB..=MAX_GAIN_DB);
     }
 
     pub fn set_q(&mut self, q: f32) {
-        self.q = q.clamp(MIN_Q, MAX_Q);
+        self.q = within(q, MIN_Q..=MAX_Q);
+    }
+
+    /// The nearest band that is in range.
+    pub fn clamped(self) -> Self {
+        let mut band = self;
+        band.set_freq(self.freq);
+        band.set_gain(self.gain_db);
+        band.set_q(self.q);
+        band
     }
 
     /// Gain of this band at `freq`, in dB.
@@ -116,7 +127,7 @@ impl Band {
 const GLIDE_SECONDS: f32 = 0.015;
 
 /// One band's filter, with separate memory for left and right.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 struct Filter {
     /// Where the band is now, on its way to the setting.
     current: Band,
@@ -196,7 +207,26 @@ impl Equaliser {
         }
     }
 
+    /// Takes over the filters' memory and where they are on their way to the
+    /// settings, but not the settings.
+    pub(crate) fn resume(&mut self, old: &Self) {
+        if self.filters.len() == old.filters.len() {
+            self.filters.copy_from_slice(&old.filters);
+        }
+    }
+
     pub(crate) fn control(&mut self) {
+        // After the sound stops, a filter's memory fades for ever. Tiny values
+        // make processors slow, so end it once it is far below hearing.
+        for memory in self
+            .filters
+            .iter_mut()
+            .flat_map(|f| f.memory.as_flattened_mut())
+        {
+            if memory.abs() < f64::from(NOTHING) {
+                *memory = 0.0;
+            }
+        }
         self.filters.truncate(self.bands.len());
         for (i, band) in self.bands.iter().enumerate() {
             match self.filters.get_mut(i) {
